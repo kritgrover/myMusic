@@ -1,10 +1,11 @@
-import '../services/auth_http_client.dart';
 import 'package:flutter/material.dart';
 import '../models/playlist.dart';
 import 'save_track_button.dart';
 import '../utils/responsive_utils.dart';
 import '../services/api_service.dart'; // For VideoInfo
 import 'section_header.dart';
+import 'album_cover.dart';
+import 'discovery_actions.dart';
 
 class HorizontalSongList extends StatelessWidget {
   final String title;
@@ -30,12 +31,18 @@ class HorizontalSongList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (songs.isEmpty) return const SizedBox.shrink();
+    final visibleSongs = songs
+        .where((song) =>
+            !recommendationHidden(context, PlaylistTrack.fromVideoInfo(song)))
+        .toList();
+    if (visibleSongs.isEmpty) return const SizedBox.shrink();
 
-    final displayedSongs =
-        songs.length > maxItems ? songs.sublist(0, maxItems) : songs;
-    final showAll =
-        (onShowAll != null && songs.length > maxItems) ? onShowAll : null;
+    final displayedSongs = visibleSongs.length > maxItems
+        ? visibleSongs.sublist(0, maxItems)
+        : visibleSongs;
+    final showAll = (onShowAll != null && visibleSongs.length > maxItems)
+        ? onShowAll
+        : null;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -118,23 +125,14 @@ class _SongCardState extends State<_SongCard> {
                   child: Stack(
                     children: [
                       Positioned.fill(
-                        child: ClipRRect(
+                        child: AlbumCover(
+                          filename: widget.song.filename,
+                          title: widget.song.title,
+                          artist: widget.song.uploader,
+                          album: widget.song.album,
+                          artworkUrl: widget.song.thumbnail,
+                          size: widget.width,
                           borderRadius: BorderRadius.circular(12),
-                          child: Image.network(
-                            AuthHttpClient.shared
-                                .cacheScopedUrl(widget.song.thumbnail),
-                            headers: AuthHttpClient.shared
-                                .authHeadersForUrl(widget.song.thumbnail),
-                            fit: BoxFit.cover,
-                            errorBuilder: (context, error, stackTrace) {
-                              return Container(
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .surfaceVariant,
-                                child: const Icon(Icons.music_note, size: 40),
-                              );
-                            },
-                          ),
                         ),
                       ),
                       Positioned(
@@ -214,6 +212,8 @@ class _SongCardState extends State<_SongCard> {
                           style: IconButton.styleFrom(
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap),
                         ),
+                      DiscoveryTrackMenu(
+                          track: PlaylistTrack.fromVideoInfo(widget.song)),
                     ],
                   ),
                 ),

@@ -5,6 +5,7 @@ import 'api_service.dart';
 import 'recently_played_service.dart';
 import 'recommendation_service.dart';
 import 'listening_session_service.dart';
+import 'listening_event_store.dart';
 import 'media_exceptions.dart';
 import '../config.dart';
 import '../models/playlist.dart';
@@ -33,6 +34,7 @@ class PlayerStateService extends ChangeNotifier {
     RecentlyPlayedService? recentlyPlayedService,
     RecommendationService? recommendationService,
     ListeningSessionService? listeningSessionService,
+    Future<ListeningEventStore>? listeningEventStore,
   })  : _audioPlayerService = audioPlayerService ?? AudioPlayerService(),
         _recentlyPlayedService = recentlyPlayedService,
         _recommendationService =
@@ -41,6 +43,7 @@ class PlayerStateService extends ChangeNotifier {
     _listening = listeningSessionService ??
         ListeningSessionService(
             audio: _audioPlayerService,
+            store: listeningEventStore,
             sendEvent: _recommendationService.recordListeningEvent,
             isSessionCurrent: () =>
                 _recommendationService.sessionScope == listeningScope);
@@ -69,10 +72,12 @@ class PlayerStateService extends ChangeNotifier {
   /// System interruptions use this to avoid resuming after a manual pause.
   int get playbackRevision => _playRequest;
   Future<void> flushListeningHistory() => _listening.flush();
+  Future<void> persistListeningHistory() => _listening.persistPending();
 
   Future<void> finishListeningSession() async {
     await _audioPlayerService.pause();
-    await _listening.finish('stopped');
+    // Signing out needs the local checkpoint, not a live server connection.
+    await _listening.finish('stopped', send: false);
   }
 
   /// Audio already changed decks on its scheduling clock. Adopt its metadata
@@ -96,6 +101,7 @@ class PlayerStateService extends ChangeNotifier {
         filename: item.filename ?? '',
         url: source,
         thumbnail: item.thumbnail,
+        spotifyId: item.spotifyId,
         duration: _audioPlayerService.duration.inMilliseconds / 1000);
     _listening.start(
         title: item.displayTitle,
@@ -139,6 +145,7 @@ class PlayerStateService extends ChangeNotifier {
       filename: filename ?? '',
       url: item.originalUrl,
       thumbnail: item.thumbnail,
+      spotifyId: item.spotifyId,
       duration: duration.inMilliseconds / 1000,
     );
     _playbackError = null;
@@ -243,6 +250,7 @@ class PlayerStateService extends ChangeNotifier {
         album: album,
         duration: duration,
         filename: recoveredDownload ? '' : filename ?? '',
+        spotifyId: spotifyId,
         url: source == null ? null : ApiService.canonicalMediaUrl(source),
       );
       _listening.start(
@@ -387,6 +395,7 @@ class PlayerStateService extends ChangeNotifier {
               filename: '',
               url: track.url,
               thumbnail: track.thumbnail,
+              spotifyId: track.spotifyId,
               duration: track.duration);
         }
         await _audioPlayerService.resume();

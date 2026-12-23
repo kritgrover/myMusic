@@ -9,7 +9,7 @@ import '../widgets/bottom_player.dart';
 import '../widgets/queue_panel.dart';
 import 'lyrics_screen.dart';
 import '../widgets/csv_progress_bar.dart';
-import '../widgets/download_progress_bar.dart';
+import '../widgets/server_download_panel.dart';
 import '../widgets/not_found_songs_dialog.dart';
 import '../widgets/unified_search_results.dart';
 import '../widgets/track_tile.dart';
@@ -19,14 +19,20 @@ import 'playlist_detail_screen.dart';
 import '../widgets/album_cover.dart';
 import '../widgets/playlist_selection_dialog.dart';
 import '../services/player_state_service.dart';
+import '../services/listening_event_store.dart';
 import '../services/queue_service.dart';
 import '../services/lyrics_service.dart';
 import '../services/api_service.dart';
+import '../services/server_download_service.dart';
 import '../services/playlist_service.dart';
 import '../services/recently_played_service.dart';
 import '../models/queue_item.dart';
 import '../models/playlist.dart';
 import '../services/recommendation_service.dart';
+import '../services/discovery_service.dart';
+import '../services/song_radio_service.dart';
+import '../widgets/discovery_actions.dart';
+import '../widgets/discovery_controls.dart';
 import '../services/auth_service.dart';
 import '../services/unified_search_controller.dart';
 import '../services/auth_http_client.dart';
@@ -98,6 +104,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   late final RecentlyPlayedService _recentlyPlayedService;
   late final PlayerStateService _playerStateService;
   late final PlaybackSessionService _playbackSession;
+  late final DiscoveryService _discoveryService;
+  late final SongRadioService _songRadio;
   late final Future<void> _offlineReady;
   final QueueService _queueService = QueueService(
       localTrackResolver: OfflineDownloadService.shared.localQueueItemFor);
@@ -112,10 +120,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Timer? _csvProgressTimer;
   String? _csvFilename;
 
-  // Download progress tracking
-  DownloadProgress? _downloadProgress;
-  Timer? _downloadProgressTimer;
-  String? _downloadId;
+  late final ServerDownloadService _serverDownloads;
 
   // Pending dialog data
   List<Map<String, dynamic>>? _pendingNotFoundSongs;
@@ -180,6 +185,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _serverDownloads = ServerDownloadService(api: _apiService)..start();
     WidgetsBinding.instance.addObserver(this);
     final offlineUserId = widget.authService.userId!;
     _offlineReady = Future<void>.microtask(() async {
@@ -201,6 +207,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _playerStateService = PlayerStateService(
       recentlyPlayedService: _recentlyPlayedService,
       recommendationService: _recommendationService,
+      listeningEventStore: createListeningEventStore(
+          userId: offlineUserId, baseUrl: _recommendationService.baseUrl),
     );
     _searchPlayback = TrackPlaybackHelper(
         apiService: _apiService,
@@ -213,6 +221,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         player: _playerStateService);
     _queueService.connectPlayback(_playerStateService,
         loadStreamingUrl: _loadStreamingUrlForAlbumItem);
+    _discoveryService = DiscoveryService();
+    _songRadio = SongRadioService(
+      queue: _queueService,
+      player: _playerStateService,
+      fetchRadio: (seed, exclude) async =>
+          (await _discoveryService.radio(seed, exclude: exclude))
+              .tracks
+              .where((track) => !_discoveryService.isHidden(track))
+              .toList(),
+      loadStreamingUrl: _loadStreamingUrlForAlbumItem,
+      isSessionCurrent: () => _discoveryService.isCurrent,
+      requestTimeout: const Duration(seconds: 40),
+    );
+    _discoveryService.addListener(_onDiscoveryChanged);
+    unawaited(_discoveryService.load());
     MobileAudioHandler.instance?.attach(_playerStateService, _queueService,
         loadStreamingUrl: _loadStreamingUrlForAlbumItem);
     unawaited(_restorePlaybackSession());
@@ -238,6 +261,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               );
             }
           });
+        } else {
+          unawaited(_continueWithRadio());
         }
       }
     });
@@ -317,35 +342,40 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) {
       unawaited(_playbackSession.flush());
+      unawaited(_playerStateService.persistListeningHistory());
+    } else {
       unawaited(_playerStateService.flushListeningHistory());
     }
   }
 
   VideoInfo _trackToVideo(PlaylistTrack t) => VideoInfo.fromPlaylistTrack(t);
 
+  int _recommendationGeneration = 0;
+  int _discoveryGeneration = 0;
+
   Future<void> _fetchRecommendations() async {
+    final generation = ++_recommendationGeneration;
     setState(() {
       _isLoadingRecommendations = true;
     });
 
     try {
-      final results = await Future.wait([
-        _recommendationService.getDailyMix(),
-        _recommendationService.getNewReleases(),
+      await Future.wait([
+        _recommendationService.getDailyMix().then((tracks) {
+          if (!mounted || generation != _recommendationGeneration) return;
+          setState(() {
+            _dailyMix = tracks.map(_trackToVideo).toList();
+            _isLoadingRecommendations = false;
+          });
+        }),
+        _recommendationService.getNewReleases().then((releases) {
+          if (!mounted || generation != _recommendationGeneration) return;
+          setState(() => _newReleases = releases);
+        }),
       ]);
-
-      if (mounted) {
-        final dailyMixTracks = results[0] as List<PlaylistTrack>;
-        final newReleases = results[1] as List<Map<String, dynamic>>;
-        setState(() {
-          _dailyMix = dailyMixTracks.map(_trackToVideo).toList();
-          _newReleases = newReleases;
-          _isLoadingRecommendations = false;
-        });
-      }
     } catch (e) {
       print('Error fetching recommendations: $e');
-      if (mounted) {
+      if (mounted && generation == _recommendationGeneration) {
         setState(() {
           _isLoadingRecommendations = false;
         });
@@ -355,27 +385,94 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   /// Fetch the richer discovery shelves independently so each renders as soon as
   /// it resolves and self-hides when empty (no single slow shelf blocks the page).
-  void _fetchDiscoveryShelves() {
-    _recommendationService.getMixes().then((v) {
-      if (mounted) setState(() => _mixes = v);
-    });
-    _recommendationService.getBecauseYouListened().then((v) {
-      if (mounted) setState(() => _becauseRows = v);
-    });
-    _recommendationService.getCuratedPlaylists().then((v) {
-      if (mounted) setState(() => _curated = v);
-    });
-    _recommendationService.getRecommendedArtists().then((v) {
-      if (mounted) setState(() => _recommendedArtists = v);
-    });
-    _recommendationService.getMoods().then((v) {
-      if (mounted) setState(() => _moods = v);
-    });
+  Future<void> _fetchDiscoveryShelves() async {
+    final generation = ++_discoveryGeneration;
+    void update(VoidCallback change) {
+      if (mounted && generation == _discoveryGeneration) setState(change);
+    }
+
+    await Future.wait([
+      _recommendationService.getMixes().then((v) => update(() => _mixes = v)),
+      _recommendationService
+          .getBecauseYouListened()
+          .then((v) => update(() => _becauseRows = v)),
+      _recommendationService
+          .getCuratedPlaylists()
+          .then((v) => update(() => _curated = v)),
+      _recommendationService
+          .getRecommendedArtists()
+          .then((v) => update(() => _recommendedArtists = v)),
+      _recommendationService.getMoods().then((v) => update(() => _moods = v)),
+    ]);
   }
 
   Future<void> _refreshHome() async {
-    _fetchDiscoveryShelves();
-    await Future.wait([_fetchRecommendations(), _loadSidebarPlaylists()]);
+    await Future.wait([
+      _fetchDiscoveryShelves(),
+      _fetchRecommendations(),
+      _loadSidebarPlaylists()
+    ]);
+  }
+
+  void _onDiscoveryChanged() {
+    _songRadio.setAutoplayEnabled(_discoveryService.preferences.autoplay);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _startSongRadio(QueueItem seed) async {
+    final started = await _songRadio.startRadio(seed);
+    if (!mounted || !_discoveryService.isCurrent) return;
+    final message = started
+        ? 'Playing radio from ${seed.title ?? 'this song'}'
+        : _songRadio.message;
+    if (message != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message)),
+      );
+    }
+  }
+
+  Future<void> _continueWithRadio() async {
+    await _songRadio.onQueueCompleted();
+    if (!mounted || !_discoveryService.isCurrent) return;
+    final message = _songRadio.message;
+    if (message != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message)),
+      );
+    }
+  }
+
+  Future<void> _lessLikeThis(QueueItem track) async {
+    try {
+      final feedbackId = await _discoveryService.lessLikeThis(track);
+      if (!mounted || !_discoveryService.isCurrent) return;
+      unawaited(_refreshHome());
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: const Text('We’ll recommend fewer songs like this.'),
+        action: SnackBarAction(
+          label: 'Undo',
+          onPressed: () => unawaited(_undoDiscoveryFeedback(feedbackId)),
+        ),
+      ));
+    } catch (_) {
+      if (!mounted || !_discoveryService.isCurrent) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Could not save your feedback. Please try again.'),
+      ));
+    }
+  }
+
+  Future<void> _undoDiscoveryFeedback(String feedbackId) async {
+    try {
+      await _discoveryService.undoFeedback(feedbackId);
+      if (mounted && _discoveryService.isCurrent) await _refreshHome();
+    } catch (_) {
+      if (!mounted || !_discoveryService.isCurrent) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Could not undo your feedback. Please try again.'),
+      ));
+    }
   }
 
   // Navigation helpers for the new shelves
@@ -470,13 +567,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         playerStateService: _playerStateService,
         queueService: _queueService,
         recentlyPlayedService: _recentlyPlayedService,
-        onDownloadStart: (downloadId) {
-          setState(() {
-            _downloadId = downloadId;
-            _downloadProgress = null;
-          });
-          _startDownloadProgressPolling(downloadId);
-        },
+        onDownloadStart: _serverDownloads.watch,
       ),
     ));
   }
@@ -743,13 +834,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         queueService: _queueService,
         recentlyPlayedService: _recentlyPlayedService,
         initialPlaylistId: playlistId,
-        onDownloadStart: (downloadId) {
-          setState(() {
-            _downloadId = downloadId;
-            _downloadProgress = null;
-          });
-          _startDownloadProgressPolling(downloadId);
-        },
+        onDownloadStart: _serverDownloads.watch,
       );
     } else if (_libraryTab == 1) {
       body = DownloadsScreen(
@@ -873,6 +958,32 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _buildGreetingHeader(),
+            DiscoveryControls(
+              service: _discoveryService,
+              onChanged: _refreshHome,
+            ),
+            ListenableBuilder(
+              listenable: _recommendationService,
+              builder: (context, _) {
+                final message = _recommendationService.discoveryMessage;
+                if (message == null) return const SizedBox.shrink();
+                return Padding(
+                  padding: ResponsiveUtils.responsivePadding(context),
+                  child: Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 12,
+                    children: [
+                      Text(message),
+                      TextButton.icon(
+                        onPressed: _refreshHome,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Retry discovery'),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
             if (_sidebarPlaylists.isNotEmpty) _buildSavedPlaylistShelf(),
             if (!_isLoadingRecommendations &&
                 _dailyMix.isEmpty &&
@@ -1512,7 +1623,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 album: track.album,
                 thumbnail: track.thumbnail,
                 duration: track.duration,
-                spotifyId: ApiService.spotifyTrackId(track.url),
+                spotifyId:
+                    track.spotifyId ?? ApiService.spotifyTrackId(track.url),
               ))
           .toList();
 
@@ -2080,6 +2192,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           title: video.title,
           artist: video.uploader,
           album: video.album,
+          spotifyId: video.spotifyId ??
+              ApiService.spotifyTrackId(video.url, id: video.id),
+          duration: video.duration,
           filename: video.filename,
           originalUrl: video.url.isEmpty ? null : video.url,
           thumbnail: video.thumbnail);
@@ -2095,6 +2210,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         title: video.title,
         artist: video.uploader,
         album: video.album,
+        spotifyId: video.spotifyId ??
+            ApiService.spotifyTrackId(video.url, id: video.id),
+        duration: video.duration,
         url: result.streamingUrl,
         originalUrl: resolved.url,
         thumbnail: video.thumbnail);
@@ -2273,11 +2391,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         video.uploader,
         album: video.album,
         duration: video.duration,
-        spotifyId: ApiService.spotifyTrackId(video.url),
+        spotifyId: video.spotifyId ??
+            ApiService.spotifyTrackId(video.url, id: video.id),
       );
       if (youtubeUrl == null || youtubeUrl.isEmpty) return null;
       return VideoInfo(
         id: video.id,
+        spotifyId: video.spotifyId,
         title: video.title,
         uploader: video.uploader,
         duration: video.duration,
@@ -2476,47 +2596,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _csvProgressTimer = null;
   }
 
-  void _startDownloadProgressPolling(String downloadId) {
-    _downloadProgressTimer?.cancel();
-    _downloadProgressTimer =
-        Timer.periodic(const Duration(milliseconds: 500), (timer) async {
-      try {
-        final progress = await _apiService.getDownloadProgress(downloadId);
-        if (mounted) {
-          setState(() {
-            _downloadProgress = progress;
-          });
-          if (progress.isCompleted || progress.hasError) {
-            timer.cancel();
-            // Clear progress after a short delay
-            Future.delayed(const Duration(seconds: 2), () {
-              if (mounted) {
-                setState(() {
-                  _downloadProgress = null;
-                  _downloadId = null;
-                });
-              }
-            });
-          }
-        }
-      } catch (e) {
-        // Progress not available yet or download finished
-        timer.cancel();
-        if (mounted) {
-          setState(() {
-            _downloadProgress = null;
-            _downloadId = null;
-          });
-        }
-      }
-    });
-  }
-
-  void _stopDownloadProgressPolling() {
-    _downloadProgressTimer?.cancel();
-    _downloadProgressTimer = null;
-  }
-
   Future<void> _showNotFoundSongsDialog(
       List<Map<String, dynamic>> notFoundSongs, String? playlistId) async {
     if (!mounted || notFoundSongs.isEmpty) return;
@@ -2625,214 +2704,223 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final wideQueue = MediaQuery.sizeOf(context).width >= 1100;
     final interceptBack = _showNowPlaying || _showLyrics || _showQueuePanel;
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.keyK, control: true): () {
-          _onSearchTap();
-          _searchFocusNode.requestFocus();
+    return DiscoveryActionScope(
+      onStartRadio: (track) => unawaited(_startSongRadio(track)),
+      onLessLikeThis: (track) => unawaited(_lessLikeThis(track)),
+      isHidden: (track) => _discoveryService.isHidden(track),
+      child: CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.keyK, control: true): () {
+            _onSearchTap();
+            _searchFocusNode.requestFocus();
+          },
+          const SingleActivator(LogicalKeyboardKey.keyK, meta: true): () {
+            _onSearchTap();
+            _searchFocusNode.requestFocus();
+          },
         },
-        const SingleActivator(LogicalKeyboardKey.keyK, meta: true): () {
-          _onSearchTap();
-          _searchFocusNode.requestFocus();
-        },
-      },
-      child: PopScope<Object?>(
-        canPop: !interceptBack,
-        onPopInvokedWithResult: (didPop, _) {
-          if (didPop || !interceptBack) return;
-          setState(() {
-            if (_showNowPlaying) {
-              _showNowPlaying = false;
-            } else {
-              _showLyrics = false;
-              _showQueuePanel = false;
-            }
-          });
-        },
-        child: Stack(fit: StackFit.expand, children: [
-          Scaffold(
-            body: SafeArea(
-              bottom: false,
-              child: Column(
-                children: [
-                  Expanded(
-                    child: Row(
-                      children: [
-                        // Persistent sidebar (medium/expanded only)
-                        if (!compact)
-                          SizedBox(
-                            width: expandedSidebar ? 220 : 72,
-                            child: AppSidebar(
-                              selectedIndex: _currentIndex,
-                              onSelect: _onNavDestinationSelected,
-                              expanded: expandedSidebar,
-                              playlists: _sidebarPlaylists,
-                              onOpenPlaylist: _openLibraryPlaylist,
-                              onCreate: _showCreateOrImportMenu,
-                              onLikedSongs: _openLikedSongs,
-                            ),
-                          ),
-                        // Top bar + current destination
-                        Expanded(
-                          child: Column(
-                            children: [
-                              AppTopBar(
-                                searchController: _searchController,
-                                searchFocusNode: _searchFocusNode,
-                                onSearchTap: _onSearchTap,
-                                onSearchSubmitted: _onSearchSubmitted,
-                                onSearchChanged: _onSearchChanged,
-                                username: widget.authService.username,
-                                onProfile: _openProfile,
-                                onFriends: _openFriends,
-                                onLogout: () async {
-                                  MobileAudioHandler.instance
-                                      ?.detach(_playerStateService);
-                                  _playerStateService.cancelPendingPlayback();
-                                  await _playerStateService
-                                      .finishListeningSession();
-                                  await _playbackSession.flush();
-                                  await widget.authService.logout();
-                                },
+        child: PopScope<Object?>(
+          canPop: !interceptBack,
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop || !interceptBack) return;
+            setState(() {
+              if (_showNowPlaying) {
+                _showNowPlaying = false;
+              } else {
+                _showLyrics = false;
+                _showQueuePanel = false;
+              }
+            });
+          },
+          child: Stack(fit: StackFit.expand, children: [
+            Scaffold(
+              body: SafeArea(
+                bottom: false,
+                child: Column(
+                  children: [
+                    Expanded(
+                      child: Row(
+                        children: [
+                          // Persistent sidebar (medium/expanded only)
+                          if (!compact)
+                            SizedBox(
+                              width: expandedSidebar ? 220 : 72,
+                              child: AppSidebar(
+                                selectedIndex: _currentIndex,
+                                onSelect: _onNavDestinationSelected,
+                                expanded: expandedSidebar,
+                                playlists: _sidebarPlaylists,
+                                onOpenPlaylist: _openLibraryPlaylist,
+                                onCreate: _showCreateOrImportMenu,
+                                onLikedSongs: _openLikedSongs,
                               ),
-                              Expanded(
-                                // Nested routes block earlier semantics inside their
-                                // container. Keep the persistent search/sidebar outside
-                                // that boundary so screen readers can still reach them.
-                                child: Semantics(
-                                  container: true,
-                                  explicitChildNodes: true,
-                                  child: Stack(
-                                    children: [
-                                      // Nested navigator for the content pane. Its root page
-                                      // is the current destination (opaque + interactive, and
-                                      // rebuilt each frame via the pages API); secondary
-                                      // screens are pushed on top imperatively via _open*.
-                                      Positioned.fill(
-                                        child: NavigatorPopHandler<Object?>(
-                                          onPopWithResult: (result) {
-                                            final navigator =
-                                                _contentNavigatorKey
-                                                    .currentState;
-                                            if (!interceptBack &&
-                                                navigator?.canPop() == true) {
-                                              navigator!.pop(result);
-                                            }
-                                          },
-                                          child: Navigator(
-                                            key: _contentNavigatorKey,
-                                            observers: [_contentNavObserver],
-                                            pages: [
-                                              MaterialPage(
-                                                key: const ValueKey(
-                                                    'content-root'),
-                                                child: _buildCurrentScreen(),
-                                              ),
-                                            ],
-                                            onPopPage: (route, result) =>
-                                                route.didPop(result),
+                            ),
+                          // Top bar + current destination
+                          Expanded(
+                            child: Column(
+                              children: [
+                                AppTopBar(
+                                  searchController: _searchController,
+                                  searchFocusNode: _searchFocusNode,
+                                  onSearchTap: _onSearchTap,
+                                  onSearchSubmitted: _onSearchSubmitted,
+                                  onSearchChanged: _onSearchChanged,
+                                  username: widget.authService.username,
+                                  onProfile: _openProfile,
+                                  onFriends: _openFriends,
+                                  onLogout: () async {
+                                    _songRadio.cancelPending();
+                                    MobileAudioHandler.instance
+                                        ?.detach(_playerStateService);
+                                    _playerStateService.cancelPendingPlayback();
+                                    await _playerStateService
+                                        .finishListeningSession();
+                                    await _playbackSession.flush();
+                                    await widget.authService.logout();
+                                  },
+                                ),
+                                Expanded(
+                                  // Nested routes block earlier semantics inside their
+                                  // container. Keep the persistent search/sidebar outside
+                                  // that boundary so screen readers can still reach them.
+                                  child: Semantics(
+                                    container: true,
+                                    explicitChildNodes: true,
+                                    child: Stack(
+                                      children: [
+                                        // Nested navigator for the content pane. Its root page
+                                        // is the current destination (opaque + interactive, and
+                                        // rebuilt each frame via the pages API); secondary
+                                        // screens are pushed on top imperatively via _open*.
+                                        Positioned.fill(
+                                          child: NavigatorPopHandler<Object?>(
+                                            onPopWithResult: (result) {
+                                              final navigator =
+                                                  _contentNavigatorKey
+                                                      .currentState;
+                                              if (!interceptBack &&
+                                                  navigator?.canPop() == true) {
+                                                navigator!.pop(result);
+                                              }
+                                            },
+                                            child: Navigator(
+                                              key: _contentNavigatorKey,
+                                              observers: [_contentNavObserver],
+                                              pages: [
+                                                MaterialPage(
+                                                  key: const ValueKey(
+                                                      'content-root'),
+                                                  child: _buildCurrentScreen(),
+                                                ),
+                                              ],
+                                              onPopPage: (route, result) =>
+                                                  route.didPop(result),
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                      // Lyrics overlay (above content + pushed screens).
-                                      if (_showLyrics &&
-                                          !compact &&
-                                          _playerStateService
-                                                  .currentTrackName !=
-                                              null)
-                                        Positioned.fill(
-                                            child: _buildLyricsOverlay()),
-                                      if (_showQueuePanel && !wideQueue) ...[
-                                        Positioned.fill(
-                                            child: ModalBarrier(
-                                          color: Colors.black54,
-                                          dismissible: true,
-                                          onDismiss: () => setState(
-                                              () => _showQueuePanel = false),
-                                        )),
-                                        Positioned.fill(
-                                            child: Align(
-                                          alignment: Alignment.centerRight,
-                                          child: _buildQueuePanel(),
-                                        )),
+                                        // Lyrics overlay (above content + pushed screens).
+                                        if (_showLyrics &&
+                                            !compact &&
+                                            _playerStateService
+                                                    .currentTrackName !=
+                                                null)
+                                          Positioned.fill(
+                                              child: _buildLyricsOverlay()),
+                                        if (_showQueuePanel && !wideQueue) ...[
+                                          Positioned.fill(
+                                              child: ModalBarrier(
+                                            color: Colors.black54,
+                                            dismissible: true,
+                                            onDismiss: () => setState(
+                                                () => _showQueuePanel = false),
+                                          )),
+                                          Positioned.fill(
+                                              child: Align(
+                                            alignment: Alignment.centerRight,
+                                            child: _buildQueuePanel(),
+                                          )),
+                                        ],
                                       ],
-                                    ],
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
-                        // Queue panel (right side, above the player)
-                        if (_showQueuePanel && wideQueue) _buildQueuePanel(),
-                      ],
+                          // Queue panel (right side, above the player)
+                          if (_showQueuePanel && wideQueue) _buildQueuePanel(),
+                        ],
+                      ),
                     ),
-                  ),
-                  // CSV / download progress bars (full width, above the player)
-                  if (_csvProgress != null && _csvFilename != null)
-                    CsvProgressBar(
-                      processed: _csvProgress!.processed,
-                      notFound: _csvProgress!.notFound,
-                      total: _csvProgress!.total,
-                      status: _csvProgress!.status,
-                      progress: _csvProgress!.progress,
+                    // CSV / download progress bars (full width, above the player)
+                    if (_csvProgress != null && _csvFilename != null)
+                      CsvProgressBar(
+                        processed: _csvProgress!.processed,
+                        notFound: _csvProgress!.notFound,
+                        total: _csvProgress!.total,
+                        status: _csvProgress!.status,
+                        progress: _csvProgress!.progress,
+                      ),
+                    ServerDownloadPanel(service: _serverDownloads),
+                    // Persistent now-playing bar (full width). Listen to BOTH the player
+                    // state and the queue so track changes (e.g. Next) refresh the bar's
+                    // artwork/title even when only the queue's currentItem changed.
+                    ListenableBuilder(
+                      listenable: _songRadio,
+                      builder: (context, _) => _songRadio.busy
+                          ? const LinearProgressIndicator(
+                              semanticsLabel: 'Finding songs for your radio',
+                              minHeight: 2,
+                            )
+                          : const SizedBox.shrink(),
                     ),
-                  if (_downloadProgress != null && _downloadId != null)
-                    DownloadProgressBar(
-                      processed: _downloadProgress!.processed,
-                      failed: _downloadProgress!.failed,
-                      total: _downloadProgress!.total,
-                      status: _downloadProgress!.status,
-                      progress: _downloadProgress!.progress,
+                    ListenableBuilder(
+                      listenable: Listenable.merge(
+                          [_playerStateService, _queueService]),
+                      builder: (context, _) {
+                        return BottomPlayer(
+                          playerService: _playerStateService.audioPlayer,
+                          currentTrackName:
+                              _playerStateService.currentTrackName,
+                          currentTrackArtist:
+                              _playerStateService.currentTrackArtist,
+                          queueService: _queueService,
+                          playerStateService: _playerStateService,
+                          padBottom: !compact,
+                          onOpenPlayer: _openNowPlaying,
+                          onQueueToggle: _toggleQueue,
+                          onLyricsToggle: _toggleLyrics,
+                          onDownload: _downloadCurrentTrack,
+                          onAddToPlaylist: _addCurrentTrackToPlaylist,
+                        );
+                      },
                     ),
-                  // Persistent now-playing bar (full width). Listen to BOTH the player
-                  // state and the queue so track changes (e.g. Next) refresh the bar's
-                  // artwork/title even when only the queue's currentItem changed.
-                  ListenableBuilder(
-                    listenable:
-                        Listenable.merge([_playerStateService, _queueService]),
-                    builder: (context, _) {
-                      return BottomPlayer(
-                        playerService: _playerStateService.audioPlayer,
-                        currentTrackName: _playerStateService.currentTrackName,
-                        currentTrackArtist:
-                            _playerStateService.currentTrackArtist,
-                        queueService: _queueService,
-                        playerStateService: _playerStateService,
-                        padBottom: !compact,
-                        onOpenPlayer: _openNowPlaying,
-                        onQueueToggle: _toggleQueue,
-                        onLyricsToggle: _toggleLyrics,
-                        onDownload: _downloadCurrentTrack,
-                        onAddToPlaylist: _addCurrentTrackToPlaylist,
-                      );
-                    },
-                  ),
-                ],
+                  ],
+                ),
               ),
+              bottomNavigationBar: compact && !keyboardVisible
+                  ? NavigationBar(
+                      selectedIndex: _currentIndex,
+                      onDestinationSelected: _onNavDestinationSelected,
+                      destinations: _navDestinations,
+                      labelBehavior:
+                          NavigationDestinationLabelBehavior.onlyShowSelected,
+                    )
+                  : null,
             ),
-            bottomNavigationBar: compact && !keyboardVisible
-                ? NavigationBar(
-                    selectedIndex: _currentIndex,
-                    onDestinationSelected: _onNavDestinationSelected,
-                    destinations: _navDestinations,
-                    labelBehavior:
-                        NavigationDestinationLabelBehavior.onlyShowSelected,
-                  )
-                : null,
-          ),
-          // Account-owned overlay: logout removes it together with the player.
-          if (compact &&
-              _showLyrics &&
-              _playerStateService.currentTrackName != null)
-            BlockSemantics(
-              child: Material(
-                color: Theme.of(context).scaffoldBackgroundColor,
-                child: SafeArea(child: _buildLyricsOverlay()),
+            // Account-owned overlay: logout removes it together with the player.
+            if (compact &&
+                _showLyrics &&
+                _playerStateService.currentTrackName != null)
+              BlockSemantics(
+                child: Material(
+                  color: Theme.of(context).scaffoldBackgroundColor,
+                  child: SafeArea(child: _buildLyricsOverlay()),
+                ),
               ),
-            ),
-          if (_showNowPlaying) BlockSemantics(child: _buildNowPlaying()),
-        ]),
+            if (_showNowPlaying) BlockSemantics(child: _buildNowPlaying()),
+          ]),
+        ),
       ),
     );
   }
@@ -2870,13 +2958,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _playbackSession.dispose();
     _completionSubscription?.cancel();
     _csvProgressTimer?.cancel();
-    _downloadProgressTimer?.cancel();
+    _serverDownloads.dispose();
     _searchController.dispose();
     _searchFocusNode.dispose();
     _musicSearch.removeListener(_onSearchStateChanged);
     _musicSearch.dispose();
     _recentlyPlayedService.removeListener(_onRecentlyPlayedChanged);
     _playerStateService.removeListener(_onTrackChanged);
+    _recommendationService.dispose();
+    _songRadio.dispose();
+    _discoveryService.removeListener(_onDiscoveryChanged);
+    _discoveryService.dispose();
     _queueService.dispose();
     _playerStateService.dispose();
     super.dispose();

@@ -27,6 +27,7 @@ A full-stack application for searching YouTube, downloading music, playing audio
 │   │   │   ├── saved_music_service.dart   # Account library state
 │   │   │   ├── playback_session_service.dart # Paused session restoration
 │   │   │   ├── listening_session_service.dart # Measured listening events
+│   │   │   ├── listening_event_store.dart # Account-scoped offline history outbox
 │   │   │   ├── playlist_service.dart      # Playlist operations
 │   │   │   ├── recently_played_service.dart
 │   │   │   ├── lyrics_service.dart        # Lyrics fetching and management
@@ -41,6 +42,7 @@ A full-stack application for searching YouTube, downloading music, playing audio
 │   ├── app.py                   # Main API server
 │   ├── spotify_service.py       # Spotify Web API integration
 │   ├── download_service.py      # YouTube download handling
+│   ├── download_jobs.py         # Persistent, account-owned server download queue
 │   ├── lyrics_service.py        # LRCLIB lyrics API integration
 │   ├── database.py              # SQLite accounts, playlists, library, history/cache
 │   ├── listening_history.py     # Cumulative listening event validation
@@ -59,7 +61,21 @@ A full-stack application for searching YouTube, downloading music, playing audio
 - ⬇️ **Audio Download**: Download audio from YouTube videos (M4A/MP3)
 - 🎵 **Media Player**: Built-in audio player with playback controls
 - 📥 **Downloads Management**: View and manage downloaded files
+- **Recoverable server downloads**: Batches survive app closure and backend
+  restarts. Home restores recent batches with progress, cancellation, and retry
+  for failed or cancelled songs; completed songs are retained. Playlist downloads
+  attach to their existing songs on the server, preserving metadata and order.
+- Server batches run at most two songs concurrently, with up to 500 songs per
+  batch and 20 active batches per account. Each file has a ten-minute processing
+  timeout and a 512 MiB temporary-file limit. Only completed files are published.
+  Recovery restarts unfinished songs; it does not promise byte-level resumption.
+  Finished batch history is retained for 24 hours; active batches do not expire.
+  An abrupt server crash can leave hidden staging folders on disk; they are
+  excluded from the library and never reused as completed downloads.
 - 🏷️ **Metadata**: Automatic metadata embedding (title, artist, album)
+- Slow metadata providers return basic parsed labels within 750 ms while a
+  separate two-worker pool finishes enrichment for later requests. Metadata
+  enrichment does not occupy the server's async playback request handler.
 - 🌐 **Streaming**: Stream tracks directly from YouTube without downloading
 
 ### Playlist Features
@@ -83,6 +99,13 @@ A full-stack application for searching YouTube, downloading music, playing audio
 - Completed device downloads include persistent track metadata, playlist membership/order, and available artwork. Search and play this collection without the backend; removing a device copy keeps the server copy and account library intact.
 - Device playback checks local files before requesting server media authorization. Queues and playback history retain canonical track references, while local storage is isolated by account and backend.
 - A previously signed-in account can reopen its offline library during network outages. Explicitly rejected credentials still require signing in again.
+- Unsent listening history is saved on the device per account and server, and
+  retried after reopening or reconnecting. Reports keep their original listening
+  dates and are removed only after the server confirms them. Signing out saves
+  the last checkpoint locally without waiting for a network connection.
+- The offline library opens from its catalog and lightweight file checks. Full
+  integrity checks run in the background; a selected track is verified before
+  playback. Large native files are hashed away from the main UI thread.
 - This first offline implementation transfers while the app is running, with progress, cancellation and retry. Interrupted files are never listed as complete. OS-managed mobile background downloads, automatic playlist synchronization, Wi-Fi-only rules and file export are follow-up work. Browser builds continue to use server downloads and do not claim device-offline support.
 - Liked Songs, saved albums, and followed artists persist in your account. Save from track rows or the player, then search, sort, and play your collection in Your Library.
 - Saving the same song from different screens shares one like; failed saves are rolled back with a retryable error.
@@ -99,6 +122,15 @@ A full-stack application for searching YouTube, downloading music, playing audio
 
 ### Spotify Integration & Recommendations
 - 🎯 **Songs for You**: Personalized recommendations based on your listening history
+- **Your Rotation** keeps familiar saved and played songs together. **Songs for You**
+  favors unheard music, varies its ordering each day, and spreads selections across
+  artists. The two sections avoid repeating recordings when alternatives exist;
+  small collections still have a playable fallback when Spotify is unavailable.
+- **Jump Back In** keeps the six most recent songs/playlists, including after restart.
+- Artist pages default to **Artist releases**. **Appears on** separately lists guest
+  appearances verified against the artist's Spotify ID and track credits.
+- Home song cards prefer album artwork. YouTube thumbnails stay visible while a
+  matching cover loads, and remain the fallback if no verified cover is found.
 - Qualified listening time, repeat plays, likes and followed artists influence ranking; intentional early skips reduce preference
 - Owned downloads and playlist or liked tracks remain available in personalized shelves when catalogue providers fail
 - 🎸 **Genre Browsing**: Explore music by genre (Pop, Rock, Hip Hop, Electronic, Jazz, Classical, Indie, Metal, and many more)
@@ -182,6 +214,13 @@ pip install -r requirements.txt
      with HTTP 403; video search and your local library remain available. See
      [Spotify's development-mode requirements](https://developer.spotify.com/documentation/web-api/concepts/quota-modes).
    - Create a new application
+   - Discovery uses supported catalog searches and artist releases rather than
+     removed recommendation/top-track/new-release endpoints. Search pages contain
+     at most ten results. Public playlist metadata may be searchable even when
+     Spotify restricts its contents; the app explains that restriction separately
+     from a temporary connection failure. This app uses Client Credentials, not
+     Spotify user sign-in. See the
+     [Development Mode migration guide](https://developer.spotify.com/documentation/web-api/tutorials/february-2026-migration-guide).
    - Copy your Client ID and Client Secret
    - Create a `.env` file in the `backend/` directory:
    ```env
@@ -311,14 +350,51 @@ be owned. Signed media links and credential-bearing metadata are rejected.
 
 ### Listening history and recommendation ranking
 
+Home's **Make it yours** controls save per account. **Familiar** favors known
+music, **Balanced** mixes unfamiliar and familiar songs, and **Discover** gives
+unheard songs priority. Recent listening is down-ranked over 2, 7, or 14 days
+respectively; artist variety increases toward Discover. Sparse libraries can
+still show repeat artists when alternatives are unavailable. **Your Rotation**
+remains a familiar shelf, distinct from the discovery selections.
+
+New listeners can choose up to five artists, or skip and return later. These
+choices seed discovery without changing followed artists. The selected artists
+rotate through the catalog's seed slots over successive days. Artist search needs
+the Spotify catalog; local library recommendations remain available when the
+catalog cannot be reached.
+
+Song menus include **Less like this**, which excludes that recording from
+recommendations and gently reduces the artist's ranking. It leaves saved music
+and playlists intact. Undo immediately from the confirmation, or later from
+**Hidden recommendations** on Home. Feedback and discovery settings persist
+on the server and are isolated by account.
+
+**Start song radio** builds a queue beginning with the selected song and up to
+20 related tracks. Failed or empty lookups preserve the current queue. Enable
+**Keep the music going** to append suggestions after the queue naturally ends;
+this setting is off by default and repeat modes take precedence. Manual Next
+does not trigger it. Queue changes, account changes, or cancelling playback
+invalidate pending radio work. Radio excludes the seed, current queue and recent
+radio selections; a full queue is left intact. During a catalog outage, radio
+can use other songs by the seed artist already in the account's library.
+
 The player measures elapsed time while audio is playing and ready, excluding
 paused/buffering time and seek jumps. It reports cumulative progress every five
 seconds and on pause or track completion/change. Each playback occurrence has
 one event ID; pause/resume keeps the same event, while replay creates another.
-Each report has a five-second delivery timeout so a stalled request cannot
-indefinitely hold up logout. Retries coalesce the latest report per event, with
-at most 32 pending events in memory. Pending reports are scoped to the authenticated session and are not an
-offline durable journal; closing the app during an outage can lose unsent time.
+Each report has a five-second delivery timeout. Checkpoints are written locally
+before delivery, coalescing the latest report per event without dropping older
+listens at a fixed event-count limit. Native apps use atomic files and browser
+builds use local preferences, partitioned by backend and immutable account ID.
+Only a matching server acknowledgement removes a saved checkpoint; a newer
+checkpoint survives an older acknowledgement. Signing out stops delivery and
+keeps unsent reports for the same account's next sign-in. Reopening restores
+the outbox even before another song is played.
+
+Pause, track changes, app backgrounding and sign-out save a checkpoint. An abrupt
+process kill can still lose playback since the last five-second checkpoint;
+clearing app/browser storage also removes unsent history. Device downloads and
+server history are independent, so this does not require downloading the audio.
 
 Authenticated `POST /history/listening` accepts, for example:
 
@@ -331,7 +407,8 @@ Authenticated `POST /history/listening` accepts, for example:
   "source_url": "https://www.youtube.com/watch?v=abcdefghijk",
   "duration_seconds": 180,
   "listened_seconds": 35.5,
-  "end_reason": "paused"
+  "end_reason": "paused",
+  "started_at": "2026-11-20T15:00:00Z"
 }
 ```
 
@@ -342,6 +419,10 @@ URL; optional `spotify_id` is an opaque ID of at most 128 letters, digits,
 underscores or hyphens. Both duration fields must be finite within 0–86400
 seconds. Listening time may exceed track duration when a listener seeks back.
 Reasons are `ongoing`, `paused`, `completed`, `skipped`, `stopped` or `error`.
+Optional `started_at` is a timezone-aware ISO timestamp for the occurrence's
+start. It is normalized to UTC and retained on retries, so delayed offline
+reports appear in the correct recap period. Future device-clock skew is clamped
+to receipt time; older clients that omit it retain receipt-time behavior.
 
 The response includes `accepted`, stored `sequence`, `listened_seconds`,
 `qualified` and `closed`. SQLite atomically keeps one row per account/event,
@@ -425,6 +506,11 @@ CLIENT_SECRET=your_client_secret
 |--------|----------|-------------|
 | POST | `/search` | Search YouTube for videos |
 | POST | `/download` | Download audio from YouTube URL |
+| POST | `/downloads/batch` | Queue a durable batch; optional per-song `playlist_id` and `playlist_song_id` attach completed files |
+| GET | `/downloads/jobs` | List the account's active and recent batches |
+| GET | `/downloads/progress/{download_id}` | Read a persisted batch and per-song results |
+| POST | `/downloads/jobs/{download_id}/cancel` | Cancel unfinished work, preserving completed songs |
+| POST | `/downloads/jobs/{download_id}/retry` | Retry only failed or cancelled songs |
 | POST | `/media/authorize` | Authorize an exact audio path for temporary playback |
 | GET | `/downloads` | List the current account's downloaded files |
 | GET/HEAD | `/downloads/{filename}` | Read owned audio, with range/seek support |
@@ -458,10 +544,16 @@ CLIENT_SECRET=your_client_secret
 | GET | `/history/recent` | Current account's recent events (`limit` 1–100) |
 | GET | `/analytics/recap` | Qualified plays and measured minutes over 7 or 30 days |
 | GET | `/recommendations/daily` | Get personalized daily mix |
+| GET | `/catalog/status` | Get catalog configuration and access capabilities (not a live health check) |
 | GET | `/recommendations/for-you` | Get personalized recommendations |
 | GET | `/recommendations/genre/{genre}` | Get tracks for a specific genre |
 | GET | `/recommendations/genres` | Get list of available genres |
 | GET | `/recommendations/browse/new-releases` | Get new album releases |
+| GET/PATCH | `/discovery/preferences` | Read or partially update account discovery choices |
+| GET | `/discovery/artists?q=...` | Search artists for discovery setup |
+| GET/POST | `/discovery/feedback` | List hidden recordings or save `less_like_this` feedback |
+| DELETE | `/discovery/feedback/{feedback_id}` | Undo the account's feedback |
+| POST | `/discovery/radio` | Find related tracks for a seed, excluding up to 100 tracks |
 
 ### Lyrics Endpoints
 | Method | Endpoint | Description |
@@ -601,10 +693,10 @@ prefetching, while crossfade uses two decks. Short tracks shorten the fade to
 avoid overlapping their entire duration. Pause, seek, manual track changes and
 queue edits invalidate stale transition work.
 
-Download matching in playlist details is deliberately non-destructive: it links
-available files in the current view using exact, unambiguous metadata. It does
-not delete/re-add stored tracks. Persisting verified links through an atomic
-track-update endpoint remains future work.
+Download matching in playlist details links existing files in the current view
+using exact, unambiguous metadata. New server batch downloads persist verified
+file links directly against the original playlist song, without deleting and
+re-adding it. A song removed or changed while downloading is left alone.
 
 ### Backend Issues
 

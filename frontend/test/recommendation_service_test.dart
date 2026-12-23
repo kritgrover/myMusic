@@ -19,6 +19,7 @@ void main() {
     'duration_seconds': 120.0,
     'listened_seconds': 34.5,
     'end_reason': 'paused',
+    'started_at': '2026-10-10T12:00:00.000Z',
   };
   final track = <String, dynamic>{
     'id': 'local:1',
@@ -40,13 +41,25 @@ void main() {
     return RecommendationService(baseUrl: base, client: client);
   }
 
+  http.Response acknowledge(http.Request request) {
+    final body = jsonDecode(request.body) as Map<String, dynamic>;
+    return http.Response(
+        jsonEncode({
+          'success': true,
+          'event_id': body['event_id'],
+          'sequence': body['sequence'],
+          'closed': false,
+        }),
+        200);
+  }
+
   test(
       'listening events send one authenticated JSON request with measured progress',
       () async {
     final requests = <http.Request>[];
     final service = serviceFor((request) async {
       requests.add(request);
-      return http.Response('{}', 200);
+      return acknowledge(request);
     });
     await service.recordListeningEvent(event);
     expect(requests, hasLength(1));
@@ -95,7 +108,7 @@ void main() {
       authorizations.add(request.headers['Authorization']);
       return authorizations.length == 1
           ? response.future
-          : Future.value(http.Response('{}', 200));
+          : Future.value(acknowledge(request));
     }, tokenProvider: () => token);
     final firstScope = service.sessionScope;
     final pending = service.recordListeningEvent(event);
@@ -146,7 +159,7 @@ void main() {
           authorizations.add(request.headers['Authorization']);
           return authorizations.length == 1
               ? response.future
-              : Future.value(http.Response('{}', 200));
+              : Future.value(acknowledge(request));
         }));
     client.configure(
         tokenProvider: () => token,
@@ -167,6 +180,116 @@ void main() {
     await service
         .recordListeningEvent({...event, 'event_id': 'event-account-b'});
     expect(authorizations, ['Bearer account-a', 'Bearer account-b']);
+  });
+
+  test('listening delivery requires an acknowledgement for the sent event',
+      () async {
+    for (final invalid in [
+      <String, dynamic>{},
+      {'success': false, 'event_id': 'event-123', 'sequence': 2},
+      {'success': true, 'event_id': 'another-event', 'sequence': 2},
+      {'success': true, 'event_id': 'event-123', 'sequence': 1},
+      {'success': true, 'event_id': 'event-123', 'sequence': '2'},
+      {'success': true, 'event_id': 'event-123', 'sequence': 0, 'closed': true},
+    ]) {
+      final service =
+          serviceFor((_) async => http.Response(jsonEncode(invalid), 200));
+      addTearDown(service.dispose);
+      await expectLater(
+          service.recordListeningEvent(event), throwsA(isA<StateError>()));
+    }
+    final malformed = serviceFor((_) async => http.Response('not json', 200));
+    addTearDown(malformed.dispose);
+    await expectLater(
+        malformed.recordListeningEvent(event), throwsA(isA<FormatException>()));
+  });
+
+  test('duplicate, newer, and closed events acknowledge safe retries',
+      () async {
+    for (final response in [
+      {'sequence': 2, 'accepted': false, 'closed': false},
+      {'sequence': 3, 'accepted': false, 'closed': false},
+      {'sequence': 1, 'accepted': false, 'closed': true},
+    ]) {
+      final service = serviceFor((_) async => http.Response(
+          jsonEncode({
+            'success': true,
+            'event_id': 'event-123',
+            ...response,
+          }),
+          200));
+      addTearDown(service.dispose);
+      await service.recordListeningEvent(event);
+    }
+  });
+
+  test('discovery timeout has a retryable state that clears on success',
+      () async {
+    final pending = Completer<http.Response>();
+    var calls = 0;
+    final client = AuthHttpClient(
+        baseUrl: base,
+        client: MockClient((_) {
+          calls++;
+          return calls == 1
+              ? pending.future
+              : Future.value(http.Response('[]', 200));
+        }));
+    final service = RecommendationService(
+        baseUrl: base,
+        client: client,
+        requestTimeout: const Duration(milliseconds: 10));
+    addTearDown(service.dispose);
+    expect(await service.getDailyMix(), isEmpty);
+    expect(service.discoveryMessage, contains('could not load'));
+    expect(await service.getDailyMix(), isEmpty);
+    expect(service.discoveryMessage, isNull);
+    pending.complete(http.Response('[]', 503));
+    await pumpEventQueue();
+    expect(service.discoveryMessage, isNull);
+    expect(calls, 2);
+  });
+
+  test('restricted playlist access is distinct from a temporary outage',
+      () async {
+    final service = serviceFor((_) async => http.Response(
+        '{"detail":"private provider response must not appear"}', 403));
+    await expectLater(service.getSpotifyPlaylistTracks('playlist'),
+        throwsA(isA<CatalogAccessException>()));
+    final unavailable = serviceFor((_) async => http.Response('{}', 503));
+    await expectLater(
+        unavailable.getSpotifyPlaylistTracks('playlist'),
+        throwsA(
+            allOf(isA<StateError>(), isNot(isA<CatalogAccessException>()))));
+  });
+
+  test('album detail errors do not leave an unrefreshable Home warning',
+      () async {
+    final service = serviceFor((_) async => http.Response('{}', 503));
+    await expectLater(
+        service.getAlbumTracks('album'), throwsA(isA<StateError>()));
+    expect(service.discoveryMessage, isNull);
+  });
+
+  test('malformed successful discovery response is unavailable, not empty',
+      () async {
+    final service =
+        serviceFor((_) async => http.Response('{"unexpected":true}', 200));
+    expect(await service.getDailyMix(), isEmpty);
+    expect(service.discoveryMessage, contains('could not load'));
+  });
+
+  test('old account failure cannot set the new account discovery message',
+      () async {
+    String token = 'account-a';
+    final response = Completer<http.Response>();
+    final service =
+        serviceFor((_) => response.future, tokenProvider: () => token);
+    final pending = service.getDailyMix();
+    token = 'account-b';
+    response.complete(http.Response('{}', 503));
+    expect(await pending, isEmpty);
+    expect(service.discoveryMessage, isNull);
   });
 
   final getters =

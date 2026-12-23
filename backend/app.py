@@ -5,6 +5,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, computed_field
 from typing import List, Optional, Dict
+from contextlib import asynccontextmanager
 import os
 import uuid
 import hashlib
@@ -16,26 +17,40 @@ from urllib.parse import quote, unquote
 from config import settings
 import httpx
 from download_service import DownloadService
+from download_jobs import DownloadJobManager
 from database import db
-from spotify_service import spotify_service, SpotifyCatalogError
+from spotify_service import spotify_service, SpotifyCatalogError, SpotifyCapabilityError
 from search_routes import build_search_router
 from unified_search import recording_key
 from lyrics_service import lyrics_service
-from metadata_service import MetadataService, _regex_parse as _enhanced_regex_parse
+from metadata_service import (MetadataService, _regex_parse as _enhanced_regex_parse,
+                              _clean_uploader, _strip_yt_noise, _is_record_label)
 from auth_utils import create_access_token, decode_access_token, create_media_token, decode_media_token
 from media_files import audio_file_response, validate_path_safety
 from source_security import youtube_url, search_query, streaming_target, VIDEO_ID
 from stream_cache import StreamCache
 from saved_library import normalize_item, validate_identity, clean_thumbnail, track_library_id
 from listening_history import validate_report
-from recommendation_ranking import ListeningPreferences, safe_track, available, normalized
+from recommendation_ranking import ListeningPreferences, safe_track, available, normalized, recommendation_identity, merge_tracks, same_recommendation_recording
+import discovery_preferences as discovery_inputs
 from mutagen.mp4 import MP4
 from mutagen.easyid3 import EasyID3
 from mutagen.id3 import ID3, APIC
 from mutagen.mp4 import MP4Cover
 
 
-app = FastAPI(title="Music Download API")
+@asynccontextmanager
+async def lifespan(application):
+    download_jobs.cleanup()
+    download_jobs.start()
+    try:
+        yield
+    finally:
+        metadata_service.close()
+        await asyncio.to_thread(download_jobs.shutdown)
+
+
+app = FastAPI(title="Music Download API", lifespan=lifespan)
 
 # CORS middleware to allow Flutter app to connect
 # Configure allowed origins - more specific than wildcard for better security
@@ -51,7 +66,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],  # Allow all origins for Flutter desktop/mobile apps
     allow_credentials=True,
-    allow_methods=["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"],  # Explicitly list allowed methods
+    allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],  # Explicitly list allowed methods
     allow_headers=["Content-Type", "Authorization", "Range", "If-Range", "Accept"],  # Only needed headers
     expose_headers=["Content-Length", "Content-Range", "Accept-Ranges"],  # For streaming support
 )
@@ -79,35 +94,24 @@ db.migrate_download_ownership(
 # Global progress tracking for CSV conversions
 csv_progress: Dict[str, Dict] = {}
 
-# Global progress tracking for downloads
-download_progress: Dict[str, Dict] = {}
-
 # Maximum age for progress entries (1 hour in seconds)
 PROGRESS_MAX_AGE = 3600
 
 def cleanup_old_progress():
-    """Remove progress entries older than PROGRESS_MAX_AGE seconds"""
+    """Expire finished CSV progress, never an import that is still running."""
     import time
     current_time = time.time()
     
     # Cleanup csv_progress
     keys_to_remove = []
     for key, value in csv_progress.items():
-        created_at = value.get('created_at', 0)
-        if current_time - created_at > PROGRESS_MAX_AGE:
+        finished = value.get('status') == 'completed' or str(value.get('status', '')).startswith('error:')
+        finished_at = value.get('finished_at', value.get('created_at', current_time))
+        if finished and current_time - finished_at > PROGRESS_MAX_AGE:
             keys_to_remove.append(key)
     for key in keys_to_remove:
         del csv_progress[key]
     
-    # Cleanup download_progress
-    keys_to_remove = []
-    for key, value in download_progress.items():
-        created_at = value.get('created_at', 0)
-        if current_time - created_at > PROGRESS_MAX_AGE:
-            keys_to_remove.append(key)
-    for key in keys_to_remove:
-        del download_progress[key]
-
 
 class SearchRequest(BaseModel):
     query: str
@@ -631,16 +635,46 @@ def download_audio(request: DownloadRequest, http_request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+class BatchDownloadItem(DownloadRequest):
+    playlist_id: Optional[str] = None
+    playlist_song_id: Optional[str] = None
+
+
 class BatchDownloadRequest(BaseModel):
-    downloads: List[DownloadRequest]
+    downloads: List[BatchDownloadItem] = Field(min_length=1, max_length=500)
+
+
+def _run_download_item(payload, user_id, is_cancelled):
+    user = db.get_user_by_id(user_id)
+    if not user or not user.get('is_active'):
+        raise ValueError('Account is unavailable')
+    result = download_service.download_audio(
+        **{key: payload[key] for key in ('url', 'title', 'artist', 'album', 'output_format', 'embed_thumbnail')},
+        owner_id=user_id, download_key=payload['download_key'], cancel_check=is_cancelled,
+    )
+    # Lease loss/shutdown may happen between the subprocess and publication.
+    # The stable file key makes this safely repeatable after a restart.
+    if is_cancelled():
+        raise RuntimeError('Download interrupted')
+    filename = _download_filename(result['filename'])
+    db.claim_download(user_id, filename)
+    if payload.get('playlist_id'):
+        db.attach_download_to_playlist(
+            user_id, payload['playlist_id'], payload['playlist_song_id'],
+            filename, result.get('file_path', ''), payload.get('playlist_original_url', ''),
+        )
+    return result
+
+
+download_jobs = DownloadJobManager(db, _run_download_item)
 
 
 @app.post("/downloads/batch")
 def start_batch_download(request: BatchDownloadRequest, http_request: Request):
-    """Start a batch download with progress tracking"""
-    import uuid
-    import time
+    """Persist validated work before acknowledging it to the client."""
     user = _require_current_user(http_request)
+    payloads = []
+    playlists = {}
     for entry in request.downloads:
         entry.url = _source_url(entry.url)
         chosen = db.get_source_preference(user['id'], recording_key({
@@ -651,73 +685,60 @@ def start_batch_download(request: BatchDownloadRequest, http_request: Request):
             entry.url = _source_url(chosen)
         if entry.output_format not in ("m4a", "mp3"):
             raise HTTPException(status_code=400, detail="Unsupported audio format")
-    download_id = str(uuid.uuid4())
-    
-    # Clean up old progress entries to prevent memory leaks
-    cleanup_old_progress()
-    
-    # Initialize progress tracking with timestamp
-    download_progress[download_id] = {
-        "user_id": user["id"],
-        "current": 0,
-        "total": len(request.downloads),
-        "status": "downloading",
-        "processed": 0,
-        "failed": 0,
-        "downloads": [],
-        "created_at": time.time()
-    }
-    
-    # Start downloads in background
-    def download_worker():
-        try:
-            for idx, download_req in enumerate(request.downloads):
-                try:
-                    result = download_service.download_audio(
-                        url=download_req.url,
-                        title=download_req.title,
-                        artist=download_req.artist,
-                        album=download_req.album,
-                        output_format=download_req.output_format,
-                        embed_thumbnail=download_req.embed_thumbnail,
-                        owner_id=user["id"],
-                    )
-                    db.claim_download(user["id"], _download_filename(result['filename']))
-                    download_progress[download_id]["processed"] += 1
-                    download_progress[download_id]["downloads"].append({
-                        "success": True,
-                        "filename": result['filename'],
-                        "title": result['title'],
-                        "artist": result['artist']
-                    })
-                except Exception as e:
-                    download_progress[download_id]["failed"] += 1
-                    download_progress[download_id]["downloads"].append({
-                        "success": False,
-                        "title": download_req.title,
-                        "error": str(e)
-                    })
-                
-                download_progress[download_id]["current"] = idx + 1
-                download_progress[download_id]["status"] = f"Downloading {download_req.title}..."
-            
-            download_progress[download_id]["status"] = "completed"
-        except Exception as e:
-            download_progress[download_id]["status"] = f"error: {str(e)}"
-    
-    import threading
-    thread = threading.Thread(target=download_worker, daemon=True)
-    thread.start()
-    
-    return {"download_id": download_id, "total": len(request.downloads)}
+        if bool(entry.playlist_id) != bool(entry.playlist_song_id):
+            raise HTTPException(status_code=400, detail="Playlist and song must be provided together")
+        payload = entry.model_dump()
+        if entry.playlist_id:
+            if entry.playlist_id not in playlists:
+                playlists[entry.playlist_id] = db.get_playlist(user['id'], entry.playlist_id)
+            playlist = playlists[entry.playlist_id]
+            song = next((song for song in playlist['songs'] if song['id'] == entry.playlist_song_id), None) if playlist else None
+            if not song:
+                raise HTTPException(status_code=404, detail="Playlist song not found")
+            payload['playlist_original_url'] = song.get('url') or ''
+        payload['download_key'] = uuid.uuid4().hex
+        payloads.append(payload)
+    download_jobs.cleanup()
+    try:
+        progress = download_jobs.submit(user['id'], payloads)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    download_jobs.start()
+    return {"download_id": progress['download_id'], "total": progress['total']}
+
+
+@app.get("/downloads/jobs")
+def list_download_jobs(request: Request):
+    download_jobs.cleanup()
+    return {"jobs": download_jobs.list(_require_current_user(request)['id'])}
 
 
 @app.get("/downloads/progress/{download_id}")
 def get_download_progress(download_id: str, request: Request):
-    """Get progress for a batch download"""
-    if download_id not in download_progress or download_progress[download_id].get("user_id") != _require_current_user(request)["id"]:
+    progress = download_jobs.get(_require_current_user(request)['id'], download_id)
+    if progress is None:
         raise HTTPException(status_code=404, detail="Download progress not found")
-    return download_progress[download_id]
+    return progress
+
+
+@app.post("/downloads/jobs/{download_id}/cancel")
+def cancel_download_job(download_id: str, request: Request):
+    progress = download_jobs.cancel(_require_current_user(request)['id'], download_id)
+    if progress is None:
+        raise HTTPException(status_code=404, detail="Download progress not found")
+    return progress
+
+
+@app.post("/downloads/jobs/{download_id}/retry")
+def retry_download_job(download_id: str, request: Request):
+    try:
+        progress = download_jobs.retry(_require_current_user(request)['id'], download_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    if progress is None:
+        raise HTTPException(status_code=404, detail="Download progress not found")
+    download_jobs.start()
+    return progress
 
 
 @app.get("/downloads")
@@ -887,14 +908,10 @@ def _normalize_for_comparison(text: str) -> str:
 
 def _album_cover_cache_key(title: str, artist: str, album: str) -> str:
     """Generate a stable cache key for album cover lookups."""
-    parts = []
-    if title:
-        parts.append(_normalize_for_comparison(title))
-    if artist:
-        parts.append(_normalize_for_comparison(artist))
-    if album:
-        parts.append(_normalize_for_comparison(album))
-    return "|".join(parts) if parts else "unknown"
+    import json
+    parts = [_normalize_for_comparison(value or '') for value in (title, artist, album)]
+    # Do not reuse covers accepted by the old title-only fuzzy matcher.
+    return "artwork-v3:" + json.dumps(parts, ensure_ascii=False, separators=(',', ':'))
 
 
 def _parse_youtube_metadata(title: str, uploader: str = "") -> dict:
@@ -1023,7 +1040,7 @@ async def clean_metadata(title: str, uploader: str = "",
         video_id = actual_id
     elif video_id and not VIDEO_ID.fullmatch(video_id):
         raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
-    return metadata_service.resolve(
+    return await metadata_service.resolve_async(
         title=title,
         uploader=uploader,
         video_id=video_id or None,
@@ -1031,9 +1048,19 @@ async def clean_metadata(title: str, uploader: str = "",
     )
 
 
+def _artwork_metadata(title: str, artist: str) -> dict:
+    parsed = _enhanced_regex_parse(title, artist or '')
+    known_artist = _clean_uploader(artist or '')
+    # A dash in a canonical title (Song - Live) is not a new artist separator.
+    if (known_artist and not _is_record_label(artist) and
+            _normalize_for_comparison(parsed['artist']) != _normalize_for_comparison(known_artist)):
+        return {'title': _strip_yt_noise(title), 'artist': known_artist}
+    return parsed
+
+
 def _build_search_term(title: str, artist: str, album: str, simplified: bool = False) -> str:
     """Build search term for iTunes. If simplified=True, use shorter form for retry."""
-    parsed = _enhanced_regex_parse(title, artist or "")
+    parsed = _artwork_metadata(title, artist or "")
     clean_title, clean_artist = parsed["title"], parsed["artist"]
     
     if simplified:
@@ -1054,48 +1081,39 @@ def _build_search_term(title: str, artist: str, album: str, simplified: bool = F
 
 
 def _score_itunes_result(result: dict, title: str, artist: str, album: str) -> int:
-    """Score an iTunes result based on how well it matches the requested track.
-    
-    Higher score = better match. Max score is 100.
-    """
-    score = 0
-    
-    result_artist = _normalize_for_comparison(result.get("artistName", ""))
-    result_track = _normalize_for_comparison(result.get("trackName", ""))
-    result_album = _normalize_for_comparison(result.get("collectionName", ""))
-    
-    norm_title = _normalize_for_comparison(title)
-    norm_artist = _normalize_for_comparison(artist)
-    norm_album = _normalize_for_comparison(album)
-    
-    # Artist match (40 points max)
-    if norm_artist:
-        if result_artist == norm_artist:
-            score += 40  # Exact match
-        elif norm_artist in result_artist or result_artist in norm_artist:
-            score += 30  # Partial match
-        elif any(word in result_artist for word in norm_artist.split() if len(word) > 2):
-            score += 15  # Word match
-    
-    # Track name match (30 points max)
-    if norm_title:
-        if result_track == norm_title:
-            score += 30  # Exact match
-        elif norm_title in result_track or result_track in norm_title:
-            score += 20  # Partial match
-        elif any(word in result_track for word in norm_title.split() if len(word) > 2):
-            score += 10  # Word match
-    
-    # Album match (30 points max)
-    if norm_album:
-        if result_album == norm_album:
-            score += 30  # Exact match
-        elif norm_album in result_album or result_album in norm_album:
-            score += 20  # Partial match
-        elif any(word in result_album for word in norm_album.split() if len(word) > 2):
-            score += 10  # Word match
-    
-    return score
+    """Accept an identified recording, never a similarly named artist/song."""
+    import re
+
+    def normalize(value):
+        return ' '.join(_normalize_for_comparison(value).split())
+
+    def credits(value):
+        # Exact full names first, then explicit collaboration separators. Avoid
+        # substring matches such as Bad Omens / Bad Omens Tribute Band.
+        return {normalize(part) for part in re.split(
+            r'\s*(?:,|&|\bfeat\.?|\bfeaturing|\bwith)\s*', value or '', flags=re.I)
+                if normalize(part)}
+
+    def track_name(value):
+        # Featured credits do not change the recording title; live/remix/
+        # acoustic labels do and must remain part of its identity.
+        value = re.sub(r'\s*[\[(](?:feat\.?|featuring)\s+[^\])]+[\])]', '', value or '', flags=re.I)
+        return normalize(value)
+
+    expected_artist = normalize(artist)
+    actual_artist = normalize(result.get('artistName', ''))
+    if (not expected_artist or expected_artist in ('unknown', 'unknown artist')
+            or not actual_artist):
+        return 0
+    if expected_artist != actual_artist and credits(artist) != credits(result.get('artistName', '')):
+        # A known primary artist may be one of an explicitly credited pair.
+        if expected_artist not in credits(result.get('artistName', '')):
+            return 0
+    if not track_name(title) or track_name(title) != track_name(result.get('trackName', '')):
+        return 0
+    if album and normalize(album) != normalize(result.get('collectionName', '')):
+        return 0
+    return 100 if album else 70
 
 
 @app.get("/album-cover")
@@ -1117,7 +1135,7 @@ async def get_album_cover(title: str, artist: str = "", album: str = ""):
         }
     
     try:
-        parsed = _enhanced_regex_parse(title, artist or "")
+        parsed = _artwork_metadata(title, artist or "")
         clean_title, clean_artist = parsed["title"], parsed["artist"]
         clean_album = album or ""
 
@@ -1145,15 +1163,15 @@ async def get_album_cover(title: str, artist: str = "", album: str = ""):
         search_term = _build_search_term(title, artist or "", album or "", simplified=False)
         _, scored_results, best_score = await _do_search(search_term)
         
-        # Retry with simplified term if no results or no good match (score < 20)
-        if (not scored_results or best_score < 20):
+        # A broad retry may find the same recording but cannot relax identity.
+        if (not scored_results or best_score < 70):
             retry_term = _build_search_term(title, artist or "", album or "", simplified=True)
             if retry_term != search_term:
                 _, scored_results, best_score = await _do_search(retry_term)
         
         if scored_results:
             best_score, best_artwork_url, best_result = scored_results[0]
-            if best_score >= 20:
+            if best_score >= 70:
                 artwork_url = best_artwork_url.replace("100x100", "600x600")
                 db.set_album_cover_cache(cache_key, artwork_url, best_score)
                 return {
@@ -1162,13 +1180,9 @@ async def get_album_cover(title: str, artist: str = "", album: str = ""):
                     "matched_artist": best_result.get("artistName"),
                     "matched_track": best_result.get("trackName"),
                 }
-            # Low confidence fallback: return result but don't cache (wrong track likely)
-            artwork_url = scored_results[0][1].replace("100x100", "600x600")
-            return {
-                "artwork_url": artwork_url,
-                "match_score": best_score,
-                "low_confidence": True,
-            }
+            # Keeping the existing thumbnail is better than showing another
+            # artist's cover. Do not return a speculative artwork URL.
+            return {"artwork_url": None, "match_score": 0}
         
         db.set_album_cover_cache(cache_key, None, 0)
         return {"artwork_url": None}
@@ -1312,6 +1326,7 @@ def convert_csv_file(filename: str, request: CsvConversionRequest, http_request:
         csv_progress[progress_key]["processed"] = result['success_count']
         csv_progress[progress_key]["not_found"] = len(result['not_found'])
         csv_progress[progress_key]["status"] = "completed"
+        csv_progress[progress_key]["finished_at"] = time.time()
         
         return {
             "success": True,
@@ -1332,6 +1347,7 @@ def convert_csv_file(filename: str, request: CsvConversionRequest, http_request:
         # Mark as error in progress
         if progress_key in csv_progress:
             csv_progress[progress_key]["status"] = f"error: {str(e)}"
+            csv_progress[progress_key]["finished_at"] = time.time()
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -1790,7 +1806,9 @@ def get_analytics_recap(request: Request, period: str = "weekly"):
 def _recommendation_context(request):
     user_id = _require_current_user(request)['id']
     library = get_saved_library(request)
-    preferences = ListeningPreferences(db.get_listening_signals(user_id), library)
+    preferences = ListeningPreferences(db.get_listening_signals(user_id), library,
+                                      settings=db.get_discovery_preferences(user_id),
+                                      feedback=db.get_discovery_feedback(user_id))
     filenames = db.owned_downloads(user_id)
 
     def owns_filename(filename):
@@ -1824,28 +1842,48 @@ def _recommendation_context(request):
     return user_id, library, preferences, local, clean
 
 
-def _recommendation_seeds(user_id, preferences):
+def _recommendation_seeds(user_id, preferences, shelf='daily'):
     tracks, artists, genre_weights = [], [], {}
     for track in preferences.top_tracks(limit=3):
         spotify_id = track.get('spotify_id')
-        info = None
-        if not spotify_id:
-            info = available(spotify_service.search_track, track['title'], track.get('artist') or 'Unknown')
-            if isinstance(info, dict):
-                spotify_id = info.get('id')
-                artist_key = normalized(info.get('artist') or track.get('artist'))
-                if info.get('artist_id'):
-                    preferences.artist_metadata.setdefault(artist_key, {'name': info.get('artist') or track.get('artist')})
-                    preferences.artist_metadata[artist_key].update(id=info['artist_id'], thumbnail=info.get('thumbnail') or '')
+        # Reuse these three bounded seed lookups for artist identity and artwork;
+        # never launch a metadata request for every card in a shelf.
+        info = available(spotify_service.search_track, track['title'], track.get('artist') or 'Unknown')
+        if isinstance(info, dict) and (recommendation_identity(info) == recommendation_identity(track) or
+                                      spotify_id and spotify_id == info.get('id')):
+            artist_key = normalized(track.get('artist'))
+            known_artist_id = preferences.artist_metadata.get(artist_key, {}).get('id')
+            if known_artist_id and info.get('artist_id') and info['artist_id'] != known_artist_id:
+                info = None
+        else:
+            info = None
+        if info:
+            spotify_id = spotify_id or info.get('id')
+            if info.get('artist_id') and normalized(info.get('artist')) == artist_key:
+                preferences.artist_metadata.setdefault(artist_key, {'name': track.get('artist')})
+                # A song's album cover is not an artist portrait.
+                preferences.artist_metadata[artist_key]['id'] = info['artist_id']
+            preferences.catalog_tracks.append({**info, 'spotify_id': info.get('id') or ''})
         if spotify_id and spotify_id not in tracks:
             tracks.append(spotify_id)
-    for artist in preferences.top_artists(limit=3):
+    # Supported catalog discovery searches two exact artists per request. Rotate
+    # explicit choices through those slots so all five matter, even when older
+    # listening history has much greater weight. Other shelves use a fresh pair.
+    chosen = preferences.seed_artists
+    if chosen:
+        offset = (datetime.now(timezone.utc).date().toordinal() + user_id +
+                  (2 if shelf == 'for-you' else 0)) % len(chosen)
+        chosen = (chosen[offset:] + chosen[:offset])[:2]
+    artist_pool = chosen + preferences.top_artists(limit=3)
+    for artist in artist_pool:
         artist_id = artist.get('id')
         if artist_id and artist_id not in artists:
             artists.append(artist_id)
             for genre in available(spotify_service.get_artist_genres, artist_id):
                 if isinstance(genre, str) and len(genre) <= 80:
                     genre_weights[genre] = genre_weights.get(genre, 0) + preferences.artists[normalized(artist['name'])]
+            if len(artists) >= 3:
+                break
     genres = sorted(genre_weights, key=lambda genre: (-genre_weights[genre], genre))[:5]
     db.set_cache(f'listening_genres:{user_id}', genres, ttl_seconds=3600)
     track_seeds, artist_seeds = tracks[:3], artists[:2]
@@ -1854,15 +1892,129 @@ def _recommendation_seeds(user_id, preferences):
             'seed_genres': genres[:remaining] or None}
 
 
-def _personalized_tracks(request, limit):
+def _personalized_tracks(request, limit, shelf='daily'):
     user_id, library, preferences, local, clean = _recommendation_context(request)
-    seeds = _recommendation_seeds(user_id, preferences)
-    candidates = available(spotify_service.get_recommendations, **seeds, limit=limit)
+    seeds = _recommendation_seeds(user_id, preferences, shelf=shelf)
+    # Rotation uses saved/played songs. Discovery searches a wider catalog pool
+    # and prioritizes unheard recordings rather than re-ranking those favorites.
+    candidates = available(spotify_service.get_recommendations, **seeds, limit=max(40, limit * 2))
     if not candidates and not any(seeds.values()):
         # The track endpoints must never return album-shaped new-release rows.
         candidates = available(spotify_service.get_genre_recommendations, 'pop', limit=limit)
     candidates = [track for candidate in candidates if (track := clean(candidate)) is not None]
-    return preferences.rank(candidates + local, limit=limit)
+    enriched = [track for candidate in preferences.catalog_tracks if (track := clean(candidate)) is not None]
+    # Merge metadata before selecting so saved filenames/explicit YouTube sources
+    # survive while matching catalog artwork replaces video thumbnails.
+    merged = merge_tracks(local + enriched + candidates)
+    rotation = preferences.rotation(local)
+    return preferences.discover(merged, limit=limit, exclude=rotation,
+                                day_seed=f'{user_id}:{datetime.now(timezone.utc).date().isoformat()}:{shelf}')
+
+
+@app.get('/discovery/preferences')
+def get_discovery_preferences(request: Request):
+    return db.get_discovery_preferences(_require_current_user(request)['id'])
+
+
+@app.patch('/discovery/preferences')
+def update_discovery_preferences(payload: Dict, request: Request):
+    changes = discovery_inputs.preference_patch(payload)
+    return db.update_discovery_preferences(_require_current_user(request)['id'], changes)
+
+
+@app.get('/discovery/artists')
+def search_discovery_artists(request: Request, q: str = ''):
+    _require_current_user(request)
+    query = discovery_inputs.text(q, 'artist search', 200, required=True)
+    if spotify_service.sp is None:
+        raise HTTPException(503, 'Artist search is unavailable. You can skip this step and choose artists later.')
+    try:
+        rows = spotify_service._search_items(query, 'artist', 10)
+        artists = []
+        for raw in rows:
+            formatted = spotify_service._format_artist(raw)
+            if formatted and formatted.get('id') and formatted.get('name'):
+                artists.append(discovery_inputs.artist({key: formatted.get(key) for key in ('id', 'name', 'thumbnail')}))
+        return {'artists': artists}
+    except Exception:
+        raise HTTPException(503, 'Artist search could not load. Please retry or choose artists later.') from None
+
+
+@app.get('/discovery/feedback')
+def get_discovery_feedback(request: Request):
+    return {'feedback': db.get_discovery_feedback(_require_current_user(request)['id'])}
+
+
+@app.post('/discovery/feedback')
+def add_discovery_feedback(payload: Dict, request: Request):
+    if set(payload) != {'action', 'track'} or payload['action'] != 'less_like_this':
+        raise HTTPException(400, 'Choose less_like_this feedback for a track')
+    track = discovery_inputs.feedback_track(payload['track'])
+    key = repr(('spotify', track['spotify_id'], track.get('artist_id', ''))) if track.get('spotify_id') else repr(recommendation_identity(track))
+    try:
+        identity = db.add_discovery_feedback(_require_current_user(request)['id'], key, track)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return {'feedback_id': identity}
+
+
+@app.delete('/discovery/feedback/{feedback_id}')
+def delete_discovery_feedback(feedback_id: str, request: Request):
+    if not db.delete_discovery_feedback(_require_current_user(request)['id'], feedback_id):
+        raise HTTPException(404, 'Discovery feedback not found')
+    return {'success': True}
+
+
+@app.post('/discovery/radio')
+def get_song_radio(payload: Dict, request: Request):
+    if set(payload) - {'seed', 'exclude', 'limit'} or 'seed' not in payload:
+        raise HTTPException(400, 'A radio seed track is required')
+    seed = discovery_inputs.track(payload['seed'])
+    excluded = payload.get('exclude', [])
+    limit = payload.get('limit', 20)
+    if not isinstance(excluded, list) or len(excluded) > 100:
+        raise HTTPException(400, 'Radio accepts up to 100 excluded tracks')
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 30:
+        raise HTTPException(400, 'Radio limit must be between 1 and 30')
+    excluded = [discovery_inputs.track(track) for track in excluded]
+    user_id, library, preferences, local, clean = _recommendation_context(request)
+    seed = clean(seed)
+    if seed is None:
+        raise HTTPException(400, 'A valid radio seed is required')
+    spotify_id, artist_id = seed.get('spotify_id'), seed.get('artist_id')
+    if not spotify_id and seed.get('url', '').startswith('https://open.spotify.com/track/'):
+        spotify_id = seed['url'].rsplit('/', 1)[-1]
+    # Metadata-only local recordings resolve at most one seed. A same-name
+    # artist or different recording must not silently become the radio seed.
+    if not spotify_id and not artist_id:
+        found = available(spotify_service.search_track, seed['title'], seed['artist'])
+        if isinstance(found, dict) and same_recommendation_recording(seed, found):
+            spotify_id = found.get('spotify_id') or found.get('id')
+            artist_id = found.get('artist_id')
+    if spotify_id:
+        seed['spotify_id'] = spotify_id
+    if artist_id:
+        seed['artist_id'] = artist_id
+    candidates = []
+    if spotify_id or artist_id:
+        candidates = available(spotify_service.get_recommendations,
+                               seed_tracks=[spotify_id] if spotify_id else None,
+                               seed_artists=[artist_id] if artist_id else None,
+                               limit=50)
+    # During a provider outage radio can continue through other recordings by
+    # its seed artist. Never fill it with unrelated liked/downloaded music.
+    related_local = [track for track in local if normalized(track.get('artist')) == normalized(seed['artist'])
+                     and not (artist_id and track.get('artist_id') and artist_id != track['artist_id'])]
+    cleaned = [track for candidate in candidates if (track := clean(candidate)) is not None]
+    tracks = preferences.discover(related_local + cleaned, limit=limit, exclude=[seed, *excluded],
+                                 strict_exclude=True,
+                                 day_seed=f"{user_id}:{datetime.now(timezone.utc).date().isoformat()}:radio:{recommendation_identity(seed)}")
+    result = {'tracks': tracks}
+    if not tracks:
+        result['message'] = 'No more related songs are available right now. Try another song or retry later.'
+    elif not candidates:
+        result['message'] = 'Playing related music from your library while the catalog is unavailable.'
+    return result
 
 
 @app.get("/recommendations/daily")
@@ -1872,7 +2024,7 @@ def get_daily_mix(request: Request):
 
 @app.get("/recommendations/for-you")
 def get_personalized_recommendations(request: Request):
-    return _personalized_tracks(request, 30)
+    return _personalized_tracks(request, 30, shelf='for-you')
 
 @app.get("/recommendations/new-releases")
 def get_new_releases(request: Request):
@@ -1892,15 +2044,13 @@ def get_new_releases(request: Request):
     return sorted(releases.values(), key=lambda item: item.get('release_date') or '', reverse=True)[:20]
 
 @app.get("/recommendations/genre/{genre}")
-def get_genre_content(genre: str):
-    """Get recommended tracks for a genre (using Spotify's recommendation engine)"""
-    try:
-        # Use genre recommendations instead of searching for user playlists
-        tracks = spotify_service.get_genre_recommendations(genre, limit=30)
-        return tracks
-    except Exception as e:
-        print(f"Error getting genre content: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+def get_genre_content(genre: str, request: Request):
+    """Apply the listener's discovery choices to supported genre search."""
+    user_id, _, preferences, _, clean = _recommendation_context(request)
+    tracks = available(spotify_service.get_genre_recommendations, genre, limit=30)
+    safe = [track for raw in tracks if (track := clean(raw)) is not None]
+    return preferences.discover(safe, limit=30,
+                                day_seed=f'{user_id}:{datetime.now(timezone.utc).date().isoformat()}:{genre}')
 
 @app.get("/recommendations/genre/{genre}/playlists")
 def get_genre_playlists(genre: str):
@@ -1932,12 +2082,22 @@ def get_available_genres():
         print(f"Error getting available genres: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.get("/catalog/status")
+def get_catalog_status():
+    """Configuration/capabilities only, without exposing secrets or probing providers."""
+    return spotify_service.catalog_status()
+
+
 @app.get("/recommendations/playlist/{playlist_id}")
 def get_spotify_playlist_tracks(playlist_id: str):
     """Get tracks from a Spotify playlist"""
     try:
         tracks = spotify_service.get_playlist_tracks(playlist_id)
         return tracks
+    except SpotifyCapabilityError:
+        raise HTTPException(status_code=403, detail=(
+            'Spotify does not allow this connection to read this playlist. '
+            'Songs, artists, and albums remain available.')) from None
     except SpotifyCatalogError:
         raise HTTPException(status_code=503, detail='Playlist tracks are temporarily unavailable. Please try again.') from None
     except Exception as e:
@@ -1966,15 +2126,24 @@ def get_made_for_you_mixes(request: Request):
     _recommendation_seeds(user_id, preferences)
     genres = db.get_cache(f'listening_genres:{user_id}') or ['pop', 'hip-hop', 'rock', 'electronic']
     mixes = []
+    enriched = [track for candidate in preferences.catalog_tracks if (track := clean(candidate)) is not None]
+    local = merge_tracks(local + [track for track in enriched
+                                 if any(same_recommendation_recording(track, item) for item in local)])
+    rotation = preferences.rotation(local)
+    if rotation:
+        mixes.append({'id': 'mix_library', 'title': 'Your Rotation', 'genre': 'library', 'tracks': rotation})
+    used = list(rotation)
     for genre in genres[:4]:
         tracks = [track for raw in available(spotify_service.get_genre_recommendations, genre, limit=15)
                   if (track := clean(raw)) is not None]
+        tracks = [track for track in tracks if not any(same_recommendation_recording(track, item) for item in used)]
+        if tracks:
+            tracks = preferences.discover(tracks, limit=15,
+                                           day_seed=f'{user_id}:{datetime.now(timezone.utc).date().isoformat()}:{genre}')
         if tracks:
             mixes.append({'id': f'mix_{genre.lower().replace(" ", "-")}', 'title': f'{genre.title()} Mix',
-                          'genre': genre, 'tracks': preferences.rank(tracks, limit=15)})
-    if not mixes and local:
-        mixes.append({'id': 'mix_library', 'title': 'Your Rotation', 'genre': 'library',
-                      'tracks': preferences.rank(local, limit=15)})
+                          'genre': genre, 'tracks': tracks})
+            used.extend(tracks)
     return mixes
 
 
@@ -2019,17 +2188,20 @@ def get_mood_playlists_endpoint(mood: str):
 def get_because_you_listened(request: Request):
     user_id, library, preferences, local, clean = _recommendation_context(request)
     _recommendation_seeds(user_id, preferences)
-    rows, seen = [], set()
+    enriched = [track for candidate in preferences.catalog_tracks if (track := clean(candidate)) is not None]
+    local = merge_tracks(local + [track for track in enriched
+                                 if any(same_recommendation_recording(track, item) for item in local)])
+    rows, seen = [], []
     for artist in preferences.top_artists(limit=3):
         artist_id, name = artist.get('id') or '', artist['name']
         raw = available(spotify_service.get_recommendations, seed_artists=[artist_id], limit=15) if artist_id else []
-        candidates = [track for candidate in raw if (track := clean(candidate)) is not None]
-        candidates.extend(track for track in local if normalized(track.get('artist')) == normalized(name))
+        artist_local = [track for track in local if normalized(track.get('artist')) == normalized(name)]
+        candidates = artist_local + [track for candidate in raw if (track := clean(candidate)) is not None]
         tracks = []
-        for track in preferences.rank(candidates, limit=15):
-            key = (normalized(track['title']), normalized(track['artist']))
-            if key not in seen:
-                seen.add(key)
+        for track in preferences.discover(candidates, limit=15,
+                day_seed=f'{user_id}:{datetime.now(timezone.utc).date().isoformat()}:{artist_id or name}'):
+            if not any(same_recommendation_recording(track, previous) for previous in seen):
+                seen.append(track)
                 tracks.append(track)
         if tracks:
             rows.append({'seed_artist_id': artist_id, 'seed_artist_name': name,
