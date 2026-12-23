@@ -1517,6 +1517,12 @@ def update_playlist_cover(playlist_id: str, request: UpdatePlaylistCoverRequest,
     return {"success": True, "coverImage": request.coverImage}
 
 
+_COVER_TYPES = {
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+    ".gif": "image/gif", ".webp": "image/webp",
+}
+
+
 @app.post("/playlists/{playlist_id}/cover/upload")
 async def upload_playlist_cover(playlist_id: str, request: Request, file: UploadFile = File(...)):
     """Upload a cover image file for a playlist"""
@@ -1525,28 +1531,28 @@ async def upload_playlist_cover(playlist_id: str, request: Request, file: Upload
     if not playlist:
         raise HTTPException(status_code=404, detail="Playlist not found")
     
-    # Validate file type
-    if not file.content_type or not file.content_type.startswith('image/'):
-        raise HTTPException(status_code=400, detail="File must be an image")
-    
-    # Create covers directory
-    covers_dir = os.path.join(BASE_DIR, "covers")
-    os.makedirs(covers_dir, exist_ok=True)
-    
-    # Generate filename
-    file_ext = os.path.splitext(file.filename or '')[1] or '.jpg'
-    cover_filename = f"{playlist_id}{file_ext}"
-    cover_path = os.path.join(covers_dir, cover_filename)
-    
-    # Save file
-    with open(cover_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-    
-    # Store relative path or URL
+    extension = next((ext for ext, mime in _COVER_TYPES.items() if file.content_type == mime), None)
+    if not extension:
+        raise HTTPException(status_code=400, detail="Choose a JPEG, PNG, GIF or WebP cover")
+
+    covers = Path(BASE_DIR) / "covers"
+    covers.mkdir(exist_ok=True)
+    target = covers / f"{playlist_id}{extension}"
+    temporary = covers / f"{uuid.uuid4()}.tmp"
+    try:
+        with temporary.open("xb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+    # A replacement in a different format must not be shadowed by an old JPEG.
+    for suffix in _COVER_TYPES:
+        if suffix != extension:
+            (covers / f"{playlist_id}{suffix}").unlink(missing_ok=True)
+
     cover_url = f"/playlists/{playlist_id}/cover"
-    
     db.update_playlist_cover(current_user["id"], playlist_id, cover_url)
-    
     return {"success": True, "coverImage": cover_url}
 
 
@@ -1559,37 +1565,11 @@ def _serve_playlist_cover(playlist: Dict, playlist_id: str):
 
     # If it's a local file path
     if cover_image.startswith("/playlists/") and cover_image.endswith("/cover"):
-        covers_dir = os.path.join(BASE_DIR, "covers")
-        cover_filename = f"{playlist_id}.jpg"
-        cover_path = os.path.join(covers_dir, cover_filename)
-
-        # Try different extensions
-        for ext in ['.jpg', '.jpeg', '.png', '.gif', '.webp']:
-            test_path = os.path.join(covers_dir, f"{playlist_id}{ext}")
-            if os.path.exists(test_path):
-                cover_path = test_path
-                break
-
-        if os.path.exists(cover_path):
-            # Determine content type from extension
-            ext = os.path.splitext(cover_path)[1].lower()
-            content_type = {
-                '.jpg': 'image/jpeg',
-                '.jpeg': 'image/jpeg',
-                '.png': 'image/png',
-                '.gif': 'image/gif',
-                '.webp': 'image/webp'
-            }.get(ext, 'image/jpeg')
-
-            return FileResponse(
-                cover_path,
-                media_type=content_type,
-                headers={
-                    "Cache-Control": "public, max-age=31536000",
-                }
-            )
-        else:
-            raise HTTPException(status_code=404, detail="Cover image file not found")
+        for extension, mime in _COVER_TYPES.items():
+            path = Path(BASE_DIR) / "covers" / f"{playlist_id}{extension}"
+            if path.is_file():
+                return FileResponse(path, media_type=mime)
+        raise HTTPException(status_code=404, detail="Cover image file not found")
 
     # If it's a URL, redirect or return it
     raise HTTPException(status_code=400, detail="External URL covers not supported via this endpoint")

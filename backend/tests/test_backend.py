@@ -296,6 +296,19 @@ class BackendRegressionTests(unittest.TestCase):
         self.assertEqual(response.json()["detail"], "YouTube audio is unavailable. Please try again later.")
         self.assertNotIn("private", response.text)
 
+    def test_cover_upload_replaces_an_older_format(self):
+        playlist = self.api.db.create_playlist(self.user["id"], "Phone photos")
+        url = "/playlists/" + playlist["id"] + "/cover"
+        for content, mime in [(b"first", "image/jpeg"), (b"replacement", "image/png")]:
+            upload = self.client.post(url + "/upload", files={"file": ("camera", content, mime)})
+            self.assertEqual(upload.status_code, 200)
+            cover = self.client.get(url)
+            self.assertEqual(cover.headers["content-type"], mime)
+            self.assertEqual(cover.content, content)
+        rejected = self.client.post(url + "/upload", files={"file": ("bad", b"x", "text/html")})
+        self.assertEqual(rejected.status_code, 400)
+        self.assertEqual(self.client.get(url).content, b"replacement")
+
     def test_cover_requires_auth_and_accepts_owner(self):
         playlist = self.api.db.create_playlist(self.user["id"], "Cover fixture")
         covers = self.root / "covers"

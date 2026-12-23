@@ -11,7 +11,6 @@ import '../services/offline_download_service.dart';
 import '../services/recently_played_service.dart';
 import '../models/playlist.dart';
 import '../models/queue_item.dart';
-import '../config.dart';
 import 'add_to_playlist_screen.dart';
 import '../utils/song_display_utils.dart';
 import '../utils/playlist_download_matching.dart';
@@ -638,21 +637,12 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     }
   }
 
-  String? _getCoverImageUrl() {
-    if (_playlist.coverImage == null) return null;
-    if (_playlist.coverImage!.startsWith('http://') ||
-        _playlist.coverImage!.startsWith('https://')) {
-      return _playlist.coverImage;
-    }
-    // Local cover image
-    return '${AppConfig.apiBaseUrl}${_playlist.coverImage}';
-  }
-
   Future<void> _editPlaylistCover() async {
     final result = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Edit Playlist Cover'),
+        scrollable: true,
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -904,7 +894,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       widget.recentlyPlayedService!.addPlaylist(
         playlistId: _playlist.id,
         title: _playlist.name,
-        thumbnail: _getCoverImageUrl(),
+        thumbnail: widget.playlistService.coverImageUrl(_playlist),
       );
     }
 
@@ -976,7 +966,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
             await widget.recentlyPlayedService!.addPlaylist(
               playlistId: _playlist.id,
               title: _playlist.name,
-              thumbnail: _getCoverImageUrl(),
+              thumbnail: widget.playlistService.coverImageUrl(_playlist),
             );
           }
 
@@ -1021,7 +1011,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       widget.recentlyPlayedService!.addPlaylist(
         playlistId: _playlist.id,
         title: _playlist.name,
-        thumbnail: _getCoverImageUrl(),
+        thumbnail: widget.playlistService.coverImageUrl(_playlist),
       );
     }
 
@@ -1102,7 +1092,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
               await widget.recentlyPlayedService!.addPlaylist(
                 playlistId: _playlist.id,
                 title: _playlist.name,
-                thumbnail: _getCoverImageUrl(),
+                thumbnail: widget.playlistService.coverImageUrl(_playlist),
               );
             }
             await widget.queueService!.playItem(0, widget.playerStateService!);
@@ -1210,11 +1200,17 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     }
   }
 
-  Widget _buildContent(BuildContext context) {
-    final primaryColor = Theme.of(context).colorScheme.primary;
-    final surfaceHover = Theme.of(context).colorScheme.surfaceVariant;
+  bool get _canQueue =>
+      widget.queueService != null && widget.playerStateService != null;
 
-    // If showing add songs screen, display that instead
+  String get _trackCount =>
+      '${_playlist.tracks.length} ${_playlist.tracks.length == 1 ? 'track' : 'tracks'}';
+
+  String get _downloadLabel => _offline.isSupported
+      ? 'Download playlist for offline'
+      : 'Prepare missing tracks on server';
+
+  Widget _buildContent(BuildContext context) {
     if (_showAddSongs) {
       return AddToPlaylistScreen(
         playlistId: _playlist.id,
@@ -1222,503 +1218,570 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         onBack: _hideAddSongs,
       );
     }
+    if (_isLoading) return const Center(child: CircularProgressIndicator());
 
-    return _isLoading
-        ? const Center(child: CircularProgressIndicator())
-        : Column(
-            children: [
-              // Playlist header
-              Container(
-                padding: ResponsiveUtils.responsivePadding(context),
-                decoration: BoxDecoration(
-                  color: Theme.of(context).colorScheme.surface,
-                  border: Border(
-                    bottom: BorderSide(
-                      color: Theme.of(context).dividerColor,
-                      width: 1,
-                    ),
+    final tracks = _sortedTracks;
+    return LayoutBuilder(builder: (context, constraints) {
+      // The library, player and keyboard can leave only part of the screen.
+      final compact = constraints.maxWidth < 600 || constraints.maxHeight < 420;
+      final header = compact ? _compactHeader(context) : _wideHeader(context);
+      return CustomScrollView(
+        slivers: [
+          if (constraints.maxHeight >= 160)
+            PinnedHeaderSliver(child: header)
+          else
+            SliverToBoxAdapter(child: header),
+          if (compact) SliverToBoxAdapter(child: _compactControls()),
+          if (tracks.isEmpty)
+            SliverFillRemaining(
+                hasScrollBody: false, child: _emptyPlaylist(context))
+          else
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              sliver: SliverList.builder(
+                itemCount: tracks.length,
+                itemBuilder: (context, index) =>
+                    _trackRow(context, tracks[index], compact),
+              ),
+            ),
+        ],
+      );
+    });
+  }
+
+  Widget _compactHeader(BuildContext context) {
+    final theme = Theme.of(context);
+    return Material(
+      color: theme.colorScheme.surface,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+        child: Row(
+          children: [
+            if (widget.onBack != null)
+              IconButton(
+                icon: const Icon(Icons.arrow_back),
+                onPressed: widget.onBack,
+                tooltip: 'Back to playlists',
+              ),
+            _PlaylistCoverWidget(
+              coverImageUrl: widget.playlistService.coverImageUrl(_playlist),
+              primaryColor: theme.colorScheme.primary,
+              onTap: _editPlaylistCover,
+              size: 48,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _playlist.name,
+                    style: theme.textTheme.titleMedium
+                        ?.copyWith(fontWeight: FontWeight.bold),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
+                  Text(
+                    '$_trackCount · ${_playlist.isPublic ? 'Public' : 'Private'}',
+                    style: theme.textTheme.bodySmall,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+            PopupMenuButton<VoidCallback>(
+              tooltip: 'More playlist actions',
+              onSelected: (action) => action(),
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                    value: _renamePlaylist,
+                    child: const Text('Rename playlist')),
+                PopupMenuItem(
+                    value: _editPlaylistCover,
+                    child: const Text('Edit playlist cover')),
+                PopupMenuItem(
+                  value: _toggleVisibility,
+                  child:
+                      Text(_playlist.isPublic ? 'Make private' : 'Make public'),
                 ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                if (_canQueue)
+                  PopupMenuItem(
+                      value: _addPlaylistToQueue,
+                      child: const Text('Add playlist to queue')),
+                if (!_offline.isSupported)
+                  PopupMenuItem(
+                    value: _downloadUndownloadedTracks,
+                    child: Text(_downloadLabel),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _compactControls() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          if (_canQueue) ...[
+            FilledButton.icon(
+              onPressed: _playPlaylist,
+              icon: const Icon(Icons.play_arrow_rounded),
+              label: const Text('Play'),
+            ),
+            IconButton.outlined(
+              tooltip: 'Shuffle',
+              onPressed: _shufflePlaylistToQueue,
+              icon: const Icon(Icons.shuffle),
+            ),
+          ],
+          IconButton(
+            tooltip: 'Add songs',
+            onPressed: _addSongs,
+            icon: const Icon(Icons.playlist_add),
+          ),
+          PopupMenuButton<PlaylistSortOption>(
+            tooltip: 'Sort tracks',
+            icon: const Icon(Icons.sort),
+            initialValue: _sortOption,
+            onSelected: _changeSortOption,
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                  value: PlaylistSortOption.defaultOrder,
+                  child: Text('Default')),
+              PopupMenuItem(
+                  value: PlaylistSortOption.artistName, child: Text('Artist')),
+              PopupMenuItem(
+                  value: PlaylistSortOption.songName, child: Text('Song')),
+            ],
+          ),
+          if (_offline.isSupported)
+            Tooltip(
+              message: _downloadLabel,
+              child: OutlinedButton.icon(
+                onPressed: _offline.isInitialized && _playlist.tracks.isNotEmpty
+                    ? _downloadOffline
+                    : null,
+                icon: const Icon(Icons.download_for_offline_outlined, size: 20),
+                label: const Text('Download for offline'),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _wideHeader(BuildContext context) {
+    final primaryColor = Theme.of(context).colorScheme.primary;
+    return Container(
+      padding: ResponsiveUtils.responsivePadding(context),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surface,
+        border: Border(
+          bottom: BorderSide(
+            color: Theme.of(context).dividerColor,
+            width: 1,
+          ),
+        ),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Back button
+          if (widget.onBack != null)
+            IconButton(
+              icon: const Icon(Icons.arrow_back),
+              onPressed: widget.onBack,
+              tooltip: 'Back to playlists',
+            ),
+          _PlaylistCoverWidget(
+            coverImageUrl: widget.playlistService.coverImageUrl(_playlist),
+            primaryColor: primaryColor,
+            onTap: _editPlaylistCover,
+          ),
+          SizedBox(
+              width: ResponsiveUtils.responsiveValue<double>(context,
+                  compact: 12, medium: 16, expanded: 20)),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  _playlist.name,
+                  style: Theme.of(context)
+                      .textTheme
+                      .headlineMedium
+                      ?.copyWith(fontWeight: FontWeight.bold),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                const SizedBox(height: 8),
+                // Track count (left) + secondary actions (right)
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    // Back button
-                    if (widget.onBack != null)
-                      IconButton(
-                        icon: const Icon(Icons.arrow_back),
-                        onPressed: widget.onBack,
-                        tooltip: 'Back to playlists',
-                      ),
-                    if (!ResponsiveUtils.isCompact(context)) ...[
-                      _PlaylistCoverWidget(
-                        coverImageUrl: _getCoverImageUrl(),
-                        primaryColor: primaryColor,
-                        onTap: _editPlaylistCover,
-                      ),
-                      SizedBox(
-                          width: ResponsiveUtils.responsiveValue<double>(
-                              context,
-                              compact: 12,
-                              medium: 16,
-                              expanded: 20)),
-                    ],
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          // Title row
-                          Row(
-                            children: [
-                              if (ResponsiveUtils.isCompact(context)) ...[
-                                _PlaylistCoverWidget(
-                                  coverImageUrl: _getCoverImageUrl(),
-                                  primaryColor: primaryColor,
-                                  onTap: _editPlaylistCover,
-                                ),
-                                const SizedBox(width: 12),
-                              ],
-                              Expanded(
-                                child: Text(
-                                  _playlist.name,
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .headlineMedium
-                                      ?.copyWith(
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.music_note,
+                          size: 18,
+                          color: Theme.of(context)
+                              .colorScheme
+                              .onSurface
+                              .withOpacity(0.5),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          _trackCount,
+                          style: Theme.of(context).textTheme.bodyMedium,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(width: 12),
+                    Flexible(
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            TextButton.icon(
+                              onPressed: _addSongs,
+                              icon: const Icon(Icons.add, size: 18),
+                              label: const Text('Add songs'),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.edit, size: 20),
+                              onPressed: _renamePlaylist,
+                              tooltip: 'Rename playlist',
+                            ),
+                            IconButton(
+                              icon: Icon(
+                                _playlist.isPublic
+                                    ? Icons.public
+                                    : Icons.lock_outline,
+                                size: 20,
                               ),
-                            ],
-                          ),
-                          const SizedBox(height: 8),
-                          // Track count (left) + secondary actions (right)
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Row(
-                                children: [
-                                  Icon(
-                                    Icons.music_note,
-                                    size: 18,
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurface
-                                        .withOpacity(0.5),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    '${_playlist.tracks.length} ${_playlist.tracks.length == 1 ? 'track' : 'tracks'}',
-                                    style:
-                                        Theme.of(context).textTheme.bodyMedium,
-                                  ),
-                                ],
+                              onPressed: _toggleVisibility,
+                              tooltip: _playlist.isPublic
+                                  ? 'Public — tap to make private'
+                                  : 'Private — tap to make public',
+                            ),
+                            if (_canQueue)
+                              IconButton(
+                                icon: const Icon(Icons.queue_music, size: 20),
+                                onPressed: _addPlaylistToQueue,
+                                tooltip: 'Add playlist to queue',
                               ),
-                              const SizedBox(width: 12),
-                              Flexible(
-                                child: Align(
-                                  alignment: Alignment.centerRight,
-                                  child: Wrap(
-                                    spacing: 8,
-                                    runSpacing: 4,
-                                    crossAxisAlignment:
-                                        WrapCrossAlignment.center,
-                                    children: [
-                                      TextButton.icon(
-                                        onPressed: _addSongs,
-                                        icon: const Icon(Icons.add, size: 18),
-                                        label: const Text('Add songs'),
-                                      ),
-                                      IconButton(
-                                        icon: const Icon(Icons.edit, size: 20),
-                                        onPressed: _renamePlaylist,
-                                        tooltip: 'Rename playlist',
-                                      ),
-                                      IconButton(
-                                        icon: Icon(
-                                          _playlist.isPublic
-                                              ? Icons.public
-                                              : Icons.lock_outline,
-                                          size: 20,
-                                        ),
-                                        onPressed: _toggleVisibility,
-                                        tooltip: _playlist.isPublic
-                                            ? 'Public — tap to make private'
-                                            : 'Private — tap to make public',
-                                      ),
-                                      if (widget.queueService != null &&
-                                          widget.playerStateService != null)
-                                        IconButton(
-                                          icon: const Icon(Icons.queue_music,
-                                              size: 20),
-                                          onPressed: _addPlaylistToQueue,
-                                          tooltip: 'Add playlist to queue',
-                                        ),
-                                      IconButton(
-                                        icon: const Icon(Icons.download,
-                                            size: 20),
-                                        onPressed: _downloadUndownloadedTracks,
-                                        tooltip: _offline.isSupported
-                                            ? 'Download playlist for offline'
-                                            : 'Prepare missing tracks on server',
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          if (_offline.isSupported) ...[
-                            const SizedBox(height: 8),
-                            AnimatedBuilder(
-                              animation: _offline,
-                              builder: (context, _) => OutlinedButton.icon(
-                                onPressed: _offline.isInitialized &&
-                                        _playlist.tracks.isNotEmpty
-                                    ? _downloadOffline
-                                    : null,
-                                icon: const Icon(
-                                    Icons.download_for_offline_outlined,
-                                    size: 20),
-                                label: const Text('Download for offline'),
-                              ),
+                            IconButton(
+                              icon: const Icon(Icons.download, size: 20),
+                              onPressed: _downloadUndownloadedTracks,
+                              tooltip: _downloadLabel,
                             ),
                           ],
-                          const SizedBox(height: 10),
-                          // Play / Shuffle (left) + Sort by (right)
-                          Wrap(
-                            spacing: 16,
-                            runSpacing: 8,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              if (widget.queueService != null &&
-                                  widget.playerStateService != null)
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 8,
-                                  children: [
-                                    FilledButton.icon(
-                                      onPressed: _playPlaylist,
-                                      style: FilledButton.styleFrom(
-                                        padding: const EdgeInsets.symmetric(
-                                            horizontal: 20, vertical: 12),
-                                        shape: RoundedRectangleBorder(
-                                          borderRadius:
-                                              BorderRadius.circular(24),
-                                        ),
-                                      ),
-                                      icon: const Icon(Icons.play_arrow_rounded,
-                                          size: 26),
-                                      label: const Text(
-                                        'Play',
-                                        style: TextStyle(
-                                            fontWeight: FontWeight.w600),
-                                      ),
-                                    ),
-                                    OutlinedButton.icon(
-                                      onPressed: _shufflePlaylistToQueue,
-                                      style: OutlinedButton.styleFrom(
-                                        padding: const EdgeInsets.symmetric(
-                                            horizontal: 18, vertical: 11),
-                                        shape: RoundedRectangleBorder(
-                                          borderRadius:
-                                              BorderRadius.circular(24),
-                                        ),
-                                      ),
-                                      icon: const Icon(Icons.shuffle, size: 22),
-                                      label: const Text(
-                                        'Shuffle',
-                                        style: TextStyle(
-                                            fontWeight: FontWeight.w500),
-                                      ),
-                                    ),
-                                  ],
-                                )
-                              else
-                                const SizedBox.shrink(),
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(
-                                    'Sort by:',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .bodyMedium
-                                        ?.copyWith(
-                                          fontWeight: FontWeight.w500,
-                                        ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Material(
-                                    child: DropdownButton<PlaylistSortOption>(
-                                      value: _sortOption,
-                                      underline: const SizedBox.shrink(),
-                                      borderRadius: BorderRadius.circular(12),
-                                      onChanged: _changeSortOption,
-                                      items: const [
-                                        DropdownMenuItem(
-                                          value:
-                                              PlaylistSortOption.defaultOrder,
-                                          child: Text('Default'),
-                                        ),
-                                        DropdownMenuItem(
-                                          value: PlaylistSortOption.artistName,
-                                          child: Text('Artist'),
-                                        ),
-                                        DropdownMenuItem(
-                                          value: PlaylistSortOption.songName,
-                                          child: Text('Song'),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ],
+                        ),
                       ),
                     ),
                   ],
                 ),
-              ),
-              // Tracks list
-              Expanded(
-                child: _playlist.tracks.isEmpty
-                    ? Center(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(
-                              Icons.queue_music,
-                              size: 64,
-                              color: Colors.grey[400],
+                if (_offline.isSupported) ...[
+                  const SizedBox(height: 8),
+                  AnimatedBuilder(
+                    animation: _offline,
+                    builder: (context, _) => OutlinedButton.icon(
+                      onPressed:
+                          _offline.isInitialized && _playlist.tracks.isNotEmpty
+                              ? _downloadOffline
+                              : null,
+                      icon: const Icon(Icons.download_for_offline_outlined,
+                          size: 20),
+                      label: const Text('Download for offline'),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                // Play / Shuffle (left) + Sort by (right)
+                Wrap(
+                  spacing: 16,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (_canQueue)
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          FilledButton.icon(
+                            onPressed: _playPlaylist,
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 20, vertical: 12),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(24),
+                              ),
                             ),
-                            const SizedBox(height: 16),
-                            Text(
-                              'No tracks in this playlist',
-                              style: Theme.of(context).textTheme.titleLarge,
+                            icon:
+                                const Icon(Icons.play_arrow_rounded, size: 26),
+                            label: const Text(
+                              'Play',
+                              style: TextStyle(fontWeight: FontWeight.w600),
                             ),
-                            const SizedBox(height: 8),
-                            Text(
-                              'Add songs to get started',
-                              style: Theme.of(context).textTheme.bodyMedium,
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: _shufflePlaylistToQueue,
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 18, vertical: 11),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(24),
+                              ),
                             ),
-                            const SizedBox(height: 24),
-                            ElevatedButton.icon(
-                              onPressed: _addSongs,
-                              icon: const Icon(Icons.add),
-                              label: const Text('Add Songs'),
+                            icon: const Icon(Icons.shuffle, size: 22),
+                            label: const Text(
+                              'Shuffle',
+                              style: TextStyle(fontWeight: FontWeight.w500),
                             ),
+                          ),
+                        ],
+                      )
+                    else
+                      const SizedBox.shrink(),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'Sort by:',
+                          style:
+                              Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                        ),
+                        const SizedBox(width: 8),
+                        Material(
+                          child: DropdownButton<PlaylistSortOption>(
+                            value: _sortOption,
+                            underline: const SizedBox.shrink(),
+                            borderRadius: BorderRadius.circular(12),
+                            onChanged: _changeSortOption,
+                            items: const [
+                              DropdownMenuItem(
+                                value: PlaylistSortOption.defaultOrder,
+                                child: Text('Default'),
+                              ),
+                              DropdownMenuItem(
+                                value: PlaylistSortOption.artistName,
+                                child: Text('Artist'),
+                              ),
+                              DropdownMenuItem(
+                                value: PlaylistSortOption.songName,
+                                child: Text('Song'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _emptyPlaylist(BuildContext context) => Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              Icons.queue_music,
+              size: 64,
+              color: Colors.grey[400],
+            ),
+            const SizedBox(height: 16),
+            Text(
+              'No tracks in this playlist',
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Add songs to get started',
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+            const SizedBox(height: 24),
+            ElevatedButton.icon(
+              onPressed: _addSongs,
+              icon: const Icon(Icons.add),
+              label: const Text('Add Songs'),
+            ),
+          ],
+        ),
+      );
+
+  Widget _trackRow(BuildContext context, PlaylistTrack track, bool compact) {
+    final primaryColor = Theme.of(context).colorScheme.primary;
+    final surfaceHover = Theme.of(context).colorScheme.surfaceVariant;
+    final String? playingUrl = widget.playerStateService?.currentTrackUrl;
+    final isCurrentlyPlaying = track.filename.isNotEmpty
+        ? playingUrl?.contains(track.filename) == true
+        : track.url != null &&
+            track.url == ApiService.youtubeSourceFromMediaUrl(playingUrl ?? '');
+    final displayTitle = getDisplayTitle(track.title, track.filename);
+
+    return Column(
+      children: [
+        Material(
+          color: isCurrentlyPlaying
+              ? primaryColor.withOpacity(0.1)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(8),
+          child: InkWell(
+            onTap: () => _playTrack(track),
+            borderRadius: BorderRadius.circular(8),
+            hoverColor: surfaceHover,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  AlbumCover(
+                    filename: track.filename.isNotEmpty ? track.filename : null,
+                    title: track.title,
+                    artist: track.artist,
+                    album: track.album,
+                    artworkUrl: (track.thumbnail != null &&
+                            !track.thumbnail!.contains('img.youtube.com'))
+                        ? track.thumbnail
+                        : null,
+                    size: ResponsiveUtils.responsiveIconSize(context, base: 40),
+                    backgroundColor: isCurrentlyPlaying
+                        ? primaryColor.withOpacity(0.2)
+                        : surfaceHover,
+                    iconColor: isCurrentlyPlaying
+                        ? primaryColor
+                        : Theme.of(context)
+                            .colorScheme
+                            .onSurface
+                            .withOpacity(0.5),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          displayTitle,
+                          style: Theme.of(context)
+                              .textTheme
+                              .bodyMedium
+                              ?.copyWith(
+                                fontWeight: isCurrentlyPlaying
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                                color: isCurrentlyPlaying ? primaryColor : null,
+                              ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        if (track.artist != null &&
+                            track.artist!.isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            track.artist!,
+                            style: Theme.of(context).textTheme.bodySmall,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SaveTrackButton(track: track),
+                      if (compact)
+                        PopupMenuButton<String>(
+                          tooltip: 'More song actions',
+                          onSelected: (value) {
+                            switch (value) {
+                              case 'queue':
+                                _addToQueue(track);
+                              case 'download':
+                                _downloadTrack(track);
+                              case 'remove':
+                                _removeTrack(track);
+                            }
+                          },
+                          itemBuilder: (_) => [
+                            if (widget.queueService != null)
+                              const PopupMenuItem(
+                                  value: 'queue', child: Text('Add to queue')),
+                            if (!_isTrackDownloaded(track))
+                              PopupMenuItem(
+                                  value: 'download',
+                                  child: Text(_offline.isSupported
+                                      ? 'Save on this device'
+                                      : 'Download to server')),
+                            const PopupMenuItem(
+                                value: 'remove',
+                                child: Text('Remove from playlist')),
                           ],
                         ),
-                      )
-                    : ListView.builder(
-                        padding: const EdgeInsets.symmetric(vertical: 8.0),
-                        itemCount: _sortedTracks.length,
-                        itemBuilder: (context, index) {
-                          final track = _sortedTracks[index];
-                          final isCurrentlyPlaying =
-                              widget.playerStateService != null &&
-                                  widget.playerStateService.currentTrackUrl
-                                          ?.contains(track.filename ?? '') ==
-                                      true;
-
-                          final displayTitle =
-                              getDisplayTitle(track.title, track.filename);
-
-                          return Column(
-                            children: [
-                              Material(
-                                color: isCurrentlyPlaying
-                                    ? primaryColor.withOpacity(0.1)
-                                    : Colors.transparent,
-                                borderRadius: BorderRadius.circular(8),
-                                child: InkWell(
-                                  onTap: () => _playTrack(track),
-                                  borderRadius: BorderRadius.circular(8),
-                                  hoverColor: surfaceHover,
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 12, vertical: 8),
-                                    child: Row(
-                                      children: [
-                                        AlbumCover(
-                                          filename: track.filename.isNotEmpty
-                                              ? track.filename
-                                              : null,
-                                          title: track.title,
-                                          artist: track.artist,
-                                          album: track.album,
-                                          artworkUrl: (track.thumbnail !=
-                                                      null &&
-                                                  !track.thumbnail!.contains(
-                                                      'img.youtube.com'))
-                                              ? track.thumbnail
-                                              : null,
-                                          size: ResponsiveUtils
-                                              .responsiveIconSize(context,
-                                                  base: 40),
-                                          backgroundColor: isCurrentlyPlaying
-                                              ? primaryColor.withOpacity(0.2)
-                                              : surfaceHover,
-                                          iconColor: isCurrentlyPlaying
-                                              ? primaryColor
-                                              : Theme.of(context)
-                                                  .colorScheme
-                                                  .onSurface
-                                                  .withOpacity(0.5),
-                                        ),
-                                        const SizedBox(width: 12),
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Text(
-                                                displayTitle,
-                                                style: Theme.of(context)
-                                                    .textTheme
-                                                    .bodyMedium
-                                                    ?.copyWith(
-                                                      fontWeight:
-                                                          isCurrentlyPlaying
-                                                              ? FontWeight.w600
-                                                              : FontWeight.w400,
-                                                      color: isCurrentlyPlaying
-                                                          ? primaryColor
-                                                          : null,
-                                                    ),
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                              ),
-                                              if (track.artist != null &&
-                                                  track.artist!.isNotEmpty) ...[
-                                                const SizedBox(height: 2),
-                                                Text(
-                                                  track.artist!,
-                                                  style: Theme.of(context)
-                                                      .textTheme
-                                                      .bodySmall,
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                ),
-                                              ],
-                                            ],
-                                          ),
-                                        ),
-                                        Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            // Add to queue button
-                                            SaveTrackButton(track: track),
-                                            if (MediaQuery.sizeOf(context)
-                                                    .width <
-                                                600)
-                                              PopupMenuButton<String>(
-                                                tooltip: 'More song actions',
-                                                onSelected: (value) {
-                                                  switch (value) {
-                                                    case 'queue':
-                                                      _addToQueue(track);
-                                                    case 'download':
-                                                      _downloadTrack(track);
-                                                    case 'remove':
-                                                      _removeTrack(track);
-                                                  }
-                                                },
-                                                itemBuilder: (_) => [
-                                                  if (widget.queueService !=
-                                                      null)
-                                                    const PopupMenuItem(
-                                                        value: 'queue',
-                                                        child: Text(
-                                                            'Add to queue')),
-                                                  if (!_isTrackDownloaded(
-                                                      track))
-                                                    PopupMenuItem(
-                                                        value: 'download',
-                                                        child: Text(_offline
-                                                                .isSupported
-                                                            ? 'Save on this device'
-                                                            : 'Download to server')),
-                                                  const PopupMenuItem(
-                                                      value: 'remove',
-                                                      child: Text(
-                                                          'Remove from playlist')),
-                                                ],
-                                              ),
-                                            if (widget.queueService != null &&
-                                                MediaQuery.sizeOf(context)
-                                                        .width >=
-                                                    600)
-                                              IconButton(
-                                                icon: const Icon(
-                                                    Icons.queue_music,
-                                                    size: 20),
-                                                onPressed: () =>
-                                                    _addToQueue(track),
-                                                tooltip: 'Add to queue',
-                                              ),
-                                            // Download status icon
-                                            if (MediaQuery.sizeOf(context)
-                                                    .width >=
-                                                600)
-                                              _isTrackDownloaded(track)
-                                                  ? IconButton(
-                                                      icon: Icon(
-                                                        Icons.check_circle,
-                                                        color: primaryColor,
-                                                        size: 20,
-                                                      ),
-                                                      onPressed: null,
-                                                      tooltip: _offline
-                                                              .isSupported
-                                                          ? 'Saved on this device'
-                                                          : 'Available on server',
-                                                    )
-                                                  : IconButton(
-                                                      icon: const Icon(
-                                                          Icons
-                                                              .download_outlined,
-                                                          size: 20),
-                                                      onPressed: () =>
-                                                          _downloadTrack(track),
-                                                      tooltip: _offline
-                                                              .isSupported
-                                                          ? 'Save on this device'
-                                                          : 'Download to server',
-                                                    ),
-                                            // Delete button
-                                            if (MediaQuery.sizeOf(context)
-                                                    .width >=
-                                                600)
-                                              IconButton(
-                                                icon: const Icon(
-                                                    Icons.delete_outline,
-                                                    size: 20),
-                                                onPressed: () =>
-                                                    _removeTrack(track),
-                                                tooltip: 'Remove from playlist',
-                                              ),
-                                          ],
-                                        ),
-                                      ],
-                                    ),
-                                  ),
+                      if (widget.queueService != null && !compact)
+                        IconButton(
+                          icon: const Icon(Icons.queue_music, size: 20),
+                          onPressed: () => _addToQueue(track),
+                          tooltip: 'Add to queue',
+                        ),
+                      // Download status icon
+                      if (!compact)
+                        _isTrackDownloaded(track)
+                            ? IconButton(
+                                icon: Icon(
+                                  Icons.check_circle,
+                                  color: primaryColor,
+                                  size: 20,
                                 ),
+                                onPressed: null,
+                                tooltip: _offline.isSupported
+                                    ? 'Saved on this device'
+                                    : 'Available on server',
+                              )
+                            : IconButton(
+                                icon: const Icon(Icons.download_outlined,
+                                    size: 20),
+                                onPressed: () => _downloadTrack(track),
+                                tooltip: _offline.isSupported
+                                    ? 'Save on this device'
+                                    : 'Download to server',
                               ),
-                              const Divider(height: 1),
-                            ],
-                          );
-                        },
-                      ),
+                      // Delete button
+                      if (!compact)
+                        IconButton(
+                          icon: const Icon(Icons.delete_outline, size: 20),
+                          onPressed: () => _removeTrack(track),
+                          tooltip: 'Remove from playlist',
+                        ),
+                    ],
+                  ),
+                ],
               ),
-            ],
-          );
+            ),
+          ),
+        ),
+        const Divider(height: 1),
+      ],
+    );
   }
 
   @override
@@ -1732,11 +1795,13 @@ class _PlaylistCoverWidget extends StatefulWidget {
   final String? coverImageUrl;
   final Color primaryColor;
   final VoidCallback onTap;
+  final double? size;
 
   const _PlaylistCoverWidget({
     required this.coverImageUrl,
     required this.primaryColor,
     required this.onTap,
+    this.size,
   });
 
   @override
@@ -1748,7 +1813,7 @@ class _PlaylistCoverWidgetState extends State<_PlaylistCoverWidget> {
 
   @override
   Widget build(BuildContext context) {
-    final coverSize =
+    final coverSize = widget.size ??
         ResponsiveUtils.responsiveLargeIconSize(context, base: 160);
     return MouseRegion(
       cursor: SystemMouseCursors.click,

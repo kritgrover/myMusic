@@ -12,6 +12,17 @@ class PlaylistService {
       : baseUrl = baseUrl ?? AppConfig.apiBaseUrl,
         _client = client ?? AuthHttpClient.shared;
 
+  String? coverImageUrl(Playlist playlist) {
+    final cover = playlist.coverImage;
+    if (cover == null || !cover.startsWith('/')) return cover;
+    // Uploaded covers keep the same path and are cached for a year.
+    final url = Uri.parse('$baseUrl$cover');
+    return url.replace(queryParameters: {
+      ...url.queryParameters,
+      'v': playlist.updatedAt.microsecondsSinceEpoch.toString(),
+    }).toString();
+  }
+
   Future<List<Playlist>> getAllPlaylists() async {
     final response = await _client.get(Uri.parse('$baseUrl/playlists'));
     if (response.statusCode != 200) {
@@ -66,27 +77,30 @@ class PlaylistService {
   Future<void> deletePlaylist(String id) async {
     final response = await _client.delete(Uri.parse('$baseUrl/playlists/$id'));
     if (response.statusCode != 200) {
-       throw Exception('Failed to delete playlist');
+      throw Exception('Failed to delete playlist');
     }
   }
 
-  Future<void> addTrackToPlaylist(String playlistId, PlaylistTrack track) async {
+  Future<void> addTrackToPlaylist(
+      String playlistId, PlaylistTrack track) async {
     final response = await _client.post(
       Uri.parse('$baseUrl/playlists/$playlistId/songs'),
       headers: {'Content-Type': 'application/json'},
       body: jsonEncode(track.toJson()),
     );
-    
+
     if (response.statusCode != 200) {
       throw Exception('Failed to add track: ${response.statusCode}');
     }
   }
 
-  Future<void> removeTrackFromPlaylist(String playlistId, String trackId) async {
+  Future<void> removeTrackFromPlaylist(
+      String playlistId, String trackId) async {
     final response = await _client.delete(
-      Uri.parse('$baseUrl/playlists/$playlistId/songs/${Uri.encodeComponent(trackId)}'),
+      Uri.parse(
+          '$baseUrl/playlists/$playlistId/songs/${Uri.encodeComponent(trackId)}'),
     );
-    
+
     if (response.statusCode != 200) {
       throw Exception('Failed to remove track: ${response.statusCode}');
     }
@@ -104,36 +118,53 @@ class PlaylistService {
     }
   }
 
-  Future<void> updatePlaylistCover(String playlistId, String? coverImageUrl) async {
+  Future<void> updatePlaylistCover(
+      String playlistId, String? coverImageUrl) async {
     final response = await _client.put(
       Uri.parse('$baseUrl/playlists/$playlistId/cover'),
       headers: {'Content-Type': 'application/json'},
       body: jsonEncode({'coverImage': coverImageUrl}),
     );
-    
+
     if (response.statusCode != 200) {
       throw Exception('Failed to update cover: ${response.statusCode}');
     }
   }
 
-  Future<void> uploadPlaylistCover(String playlistId, List<int> imageBytes, String filename) async {
+  Future<void> uploadPlaylistCover(
+      String playlistId, List<int> imageBytes, String filename) async {
+    // Phone cameras and browser pickers can supply a missing or stale suffix.
+    // The API validates the MIME type and uses the suffix to serve the cover.
+    final subtype = switch (imageBytes) {
+      [0xff, 0xd8, 0xff, ...] => 'jpeg',
+      [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...] => 'png',
+      [0x47, 0x49, 0x46, 0x38, 0x37 || 0x39, 0x61, ...] => 'gif',
+      [0x52, 0x49, 0x46, 0x46, _, _, _, _, 0x57, 0x45, 0x42, 0x50, ...] =>
+        'webp',
+      _ =>
+        throw const FormatException('Choose a JPEG, PNG, GIF or WebP image.'),
+    };
+    final extension = subtype == 'jpeg' ? 'jpg' : subtype;
     final request = _client.multipartRequest(
       'POST',
       Uri.parse('$baseUrl/playlists/$playlistId/cover/upload'),
     );
-    
+
     final file = http.MultipartFile.fromBytes(
       'file',
       imageBytes,
-      filename: filename,
+      filename:
+          filename.endsWith('.$extension') ? filename : 'cover.$extension',
+      contentType: http.MediaType('image', subtype),
     );
     request.files.add(file);
-    
+
     final response = await _client.sendMultipart(request);
-    
+
     if (response.statusCode != 200) {
       final errorBody = response.body;
-      throw Exception('Failed to upload cover: ${response.statusCode} - $errorBody');
+      throw Exception(
+          'Failed to upload cover: ${response.statusCode} - $errorBody');
     }
   }
 }
