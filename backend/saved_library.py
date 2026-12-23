@@ -1,5 +1,7 @@
 """Small, bounded, token-free metadata records for the persistent user library."""
 
+import hashlib
+import json
 import math
 import re
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
@@ -15,6 +17,13 @@ TEXT_FIELDS = {
     "albums": {"title": 300, "artist": 300, "thumbnail": 2048},
     "artists": {"name": 300, "thumbnail": 2048},
 }
+
+
+def track_library_id(title: str, artist: str) -> str:
+    """Match Flutter's SavedMusicService.trackKey, including compact UTF-8 JSON."""
+    fields = [re.sub(r"[\s\ufeff]+", " ", value or "").strip().lower() for value in (title, artist)]
+    encoded = json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return "track_" + hashlib.sha256(encoded).hexdigest()
 
 
 def validate_identity(kind, item_id):

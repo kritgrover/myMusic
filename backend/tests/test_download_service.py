@@ -4,7 +4,9 @@ import os
 import json
 import subprocess
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -29,7 +31,9 @@ class YouTubeExtractionTests(unittest.TestCase):
         cls.environment.__exit__(None, None, None)
 
     def setUp(self):
-        self.service = object.__new__(self.module.DownloadService)
+        with patch.object(self.module.DownloadService, "_init_executables"):
+            self.service = self.module.DownloadService(self.root)
+        del self.service._js_runtime  # Exercise runtime discovery with the test's PATH mocks.
         self.service.yt_dlp_exe = ["fixture-python", "-m", "yt_dlp"]
         self.service.ffmpeg_exe = "ffmpeg"
 
@@ -77,6 +81,26 @@ class YouTubeExtractionTests(unittest.TestCase):
                 with self.subTest(requested=requested):
                     self.service.search_youtube("metallica", max_results=requested)
                     self.assertEqual(run.call_args.args[0][-1], f"ytsearch{bounded}:metallica")
+
+    def test_search_handles_partial_metadata_and_skips_unplayable_entries(self):
+        entries = [
+            None, {}, dict(id=None), dict(id=123), dict(id="not-a-video-id"),
+            dict(id="fixture0001", is_live=True),
+            dict(id="fixture0002", live_status="is_live", duration=None),
+            dict(id="fixture0003", live_status="is_upcoming", duration=200),
+            dict(id="fixture0004", duration="invalid"),
+            dict(id="fixture0005", duration=None, title=None, uploader=None, channel="Artist"),
+            dict(id="fixture0006", duration=120, title="Song"),
+        ]
+        with self.resolve_result(json.dumps({"entries": entries})):
+            results = self.service.search_youtube("artist", max_results=20)
+            self.assertEqual([item['id'] for item in results], ["fixture0005", "fixture0006"])
+            self.assertEqual(results[0]["uploader"], "Artist")
+            self.assertEqual(results[0]["duration"], 0)
+            self.assertTrue(results[0]["title"])
+            self.assertEqual(results[1]["uploader"], "")
+            self.assertEqual(self.service.search_youtube("artist", duration_min=1, max_results=20),
+                             [results[1]])
 
     def test_search_specs_reject_invalid_counts_and_unsafe_queries(self):
         self.service._js_runtime = None
@@ -142,6 +166,50 @@ class YouTubeExtractionTests(unittest.TestCase):
             with self.subTest(output=output), self.resolve_result(output):
                 with self.assertRaisesRegex(RuntimeError, "Invalid direct audio"):
                     self.service.get_streaming_url(self.source)
+
+    def test_direct_stream_cache_shares_canonical_urls_and_expires(self):
+        with self.resolve_result(self.direct) as run, patch.object(self.module.time, "monotonic") as clock:
+            clock.return_value = 10
+            self.assertEqual(self.service.get_streaming_url(self.source), self.direct)
+            clock.return_value = 129
+            self.assertEqual(self.service.get_streaming_url("https://youtu.be/testFixture?si=x"), self.direct)
+            run.assert_called_once()
+            clock.return_value = 130
+            run.return_value.stdout = self.direct + "&new=1"
+            self.assertEqual(self.service.get_streaming_url(self.source), self.direct + "&new=1")
+            self.assertEqual(run.call_count, 2)
+
+    def test_direct_stream_cache_evicts_oldest_and_retries_failed_resolutions(self):
+        with self.resolve_result("", "unavailable", 1):
+            with self.assertRaisesRegex(Exception, "unavailable"):
+                self.service.get_streaming_url(self.source)
+        with self.resolve_result(self.direct) as run, patch.object(self.service, "_STREAM_URL_LIMIT", 2):
+            for video_id in ("testFixture", "fixture0001", "fixture0002", "fixture0001", "testFixture"):
+                self.assertEqual(self.service.get_streaming_url("https://youtu.be/" + video_id), self.direct)
+            self.assertEqual(run.call_count, 4)
+
+    def test_overlapping_probes_share_resolution_without_blocking_other_tracks(self):
+        started, release = Event(), Event()
+
+        def resolve(args, url, flags):
+            if url == self.source:
+                started.set()
+                self.assertTrue(release.wait(5))
+            return SimpleNamespace(stdout=self.direct)
+
+        with patch.object(self.service, "_resolve_stream", side_effect=resolve) as resolver, \
+                ThreadPoolExecutor(max_workers=3) as pool:
+            first = pool.submit(self.service.get_streaming_url, self.source)
+            try:
+                self.assertTrue(started.wait(2))
+                second = pool.submit(self.service.get_streaming_url, self.source)
+                other = pool.submit(self.service.get_streaming_url, "https://youtu.be/fixture0001")
+                self.assertEqual(other.result(timeout=2), self.direct)
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=2), self.direct)
+            self.assertEqual(second.result(timeout=2), self.direct)
+            self.assertEqual(resolver.call_count, 2)
 
     def test_format_selector_excludes_manifests_and_prefers_direct_aac(self):
         with self.resolve_result(self.direct + "\n") as run:

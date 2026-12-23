@@ -2,16 +2,18 @@ import os
 import subprocess
 import re
 import json
+import math
 import platform
 import shutil
 import csv
 import time
 from pathlib import Path
 from datetime import timedelta
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from threading import Lock
 from mutagen.easyid3 import EasyID3
 from mutagen.mp4 import MP4, MP4Tags
-from source_security import youtube_url, search_query, streaming_target
+from source_security import VIDEO_ID, youtube_url, search_query, streaming_target
 from urllib.parse import urlsplit
 import uuid
 import tempfile
@@ -19,11 +21,17 @@ import signal
 
 
 class DownloadService:
+    _STREAM_URL_TTL = 120
+    _STREAM_URL_LIMIT = 32
+
     def __init__(self, output_dir="downloads"):
         self.output_dir = output_dir
         os.makedirs(output_dir, exist_ok=True)
         self._init_executables()
         self._js_runtime = self._find_js_runtime()
+        self._stream_lock = Lock()
+        self._stream_urls = {}
+        self._pending_streams = {}
 
     @staticmethod
     def _find_js_runtime():
@@ -244,22 +252,27 @@ class DownloadService:
         for entry in entries[:max_results]:
             if not isinstance(entry, dict):
                 continue
-            vid_id = entry.get('id', '')
-            vid_title = entry.get('title', '')
-            uploader = entry.get('uploader', '')
-            duration = entry.get('duration', 0)
-            url = f"https://www.youtube.com/watch?v={vid_id}"
-            
-            # Filter out of duration range
-            if duration < duration_min or duration > duration_max:
+            vid_id = entry.get('id')
+            if not isinstance(vid_id, str) or not VIDEO_ID.fullmatch(vid_id):
                 continue
+            if entry.get('is_live') or entry.get('live_status') in ('is_live', 'is_upcoming', 'post_live'):
+                continue
+            # Flat YouTube results may omit metadata or explicitly return null.
+            duration = entry.get('duration')
+            if duration is None:
+                duration = 0
+            if (type(duration) not in (int, float) or not math.isfinite(duration)
+                    or not duration_min <= duration <= duration_max):
+                continue
+            title = entry.get('title')
+            uploader = entry.get('uploader') or entry.get('channel')
             
             results.append({
                 'id': vid_id,
-                'title': vid_title,
-                'uploader': uploader,
+                'title': title if isinstance(title, str) and title else "YouTube video",
+                'uploader': uploader if isinstance(uploader, str) else "",
                 'duration': duration,
-                'url': url,
+                'url': f"https://www.youtube.com/watch?v={vid_id}",
                 'thumbnail': f"https://img.youtube.com/vi/{vid_id}/hqdefault.jpg"
             })
         
@@ -360,8 +373,36 @@ class DownloadService:
         }
     
     def get_streaming_url(self, url: str):
-        """Get direct streaming URL from YouTube URL without downloading"""
+        """Reuse a validated CDN URL across a player's probes and byte ranges."""
         url = youtube_url(url)
+        with self._stream_lock:
+            cached = self._stream_urls.get(url)
+            if cached and cached[0] > time.monotonic():
+                return cached[1]
+            self._stream_urls.pop(url, None)
+            pending = self._pending_streams.get(url)
+            if pending is None:
+                self._pending_streams[url] = resolution = Future()
+
+        # Concurrent probes share one extraction. Other tracks can resolve independently.
+        if pending is not None:
+            return pending.result()
+        try:
+            target = self._resolve_direct_url(url)
+        except BaseException as exc:
+            with self._stream_lock:
+                del self._pending_streams[url]
+            resolution.set_exception(exc)
+            raise
+        with self._stream_lock:
+            del self._pending_streams[url]
+            if len(self._stream_urls) >= self._STREAM_URL_LIMIT:
+                self._stream_urls.pop(next(iter(self._stream_urls)))
+            self._stream_urls[url] = (time.monotonic() + self._STREAM_URL_TTL, target)
+        resolution.set_result(target)
+        return target
+
+    def _resolve_direct_url(self, url: str):
         creationflags = self._get_creationflags()
         
         # Check if yt-dlp is available

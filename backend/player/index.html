@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f0f0f">
+  <meta name="referrer" content="no-referrer">
+  <title>myMusic</title>
+  <link rel="stylesheet" href="player.css?v=3">
+  <script src="player.js?v=3" defer></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+    <symbol id="album" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7" stroke="currentColor" stroke-width="6" fill="none"/><circle cx="12" cy="12" r="2"/></symbol>
+    <symbol id="note" viewBox="0 0 24 24"><path d="M12 3v10.6A4.5 4.5 0 1 0 14 17V7h5V3z"/></symbol>
+    <symbol id="house" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" d="M4.5 10 12 3.5 19.5 10v10H15v-6H9v6H4.5z"/></symbol>
+    <symbol id="magnify" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" d="M16 16l6 6M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0"/></symbol>
+    <symbol id="collection" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M3 6v15h15M7 3h14v14H7z"/><path d="M14 6v5a2.25 2.25 0 1 0 1.5 2V8h2.5V6z"/></symbol>
+    <symbol id="heart" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" d="M12 21C8 17 2 13 2 8a5.5 5.5 0 0 1 10-3 5.5 5.5 0 0 1 10 3c0 5-6 9-10 13Z"/></symbol>
+    <symbol id="exit" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" d="M12 3H3v18h9M9 12h12m-5-5 5 5-5 5"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M7 5a1 1 0 0 1 1.5-.86l12 7a1 1 0 0 1 0 1.72l-12 7A1 1 0 0 1 7 19Z"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><rect x="5" y="4" width="5" height="16" rx="1"/><rect x="14" y="4" width="5" height="16" rx="1"/></symbol>
+    <symbol id="skip" viewBox="0 0 24 24"><path d="M4 4v16l12-8zM17 4h3v16h-3z"/></symbol>
+  </svg>
+
+  <section id="signin">
+    <form id="login">
+      <h1>Sign in to myMusic</h1>
+      <label><input id="username" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder=" " required><span>Username</span></label>
+      <label><input id="password" type="password" autocomplete="current-password" placeholder=" " required><span>Password</span></label>
+      <p id="login-error" role="alert"></p>
+      <button class="primary" type="submit">Login</button>
+      <small>Music server</small>
+      <p id="server"></p>
+    </form>
+  </section>
+
+  <div id="app" hidden>
+    <nav aria-label="Main">
+      <div class="brand"><svg aria-hidden="true"><use href="#album"/></svg><span>myMusic</span></div>
+      <button data-view="home" aria-label="Home"><svg aria-hidden="true"><use href="#house"/></svg><span>Home</span></button>
+      <button data-view="discover" aria-label="Search"><svg aria-hidden="true"><use href="#magnify"/></svg><span>Search</span></button>
+      <button data-view="library" aria-label="Library"><svg aria-hidden="true"><use href="#collection"/></svg><span>Library</span></button>
+    </nav>
+
+    <header>
+      <form id="search" role="search">
+        <button type="submit" aria-label="Search YouTube"><svg aria-hidden="true"><use href="#magnify"/></svg></button>
+        <input id="query" type="search" aria-label="Song, artist or YouTube link" placeholder="What do you want to play?" maxlength="500" enterkeyhint="search" required>
+        <button type="button" id="clear" aria-label="Clear search" hidden>×</button>
+      </form>
+      <details id="account">
+        <summary aria-label="Account"><span></span><b></b></summary>
+        <div><strong></strong><button id="signout"><svg aria-hidden="true"><use href="#exit"/></svg>Log out</button></div>
+      </details>
+    </header>
+
+    <main>
+      <section id="home">
+        <h1 id="greeting"></h1>
+        <section id="made" hidden>
+          <div class="section-title"><h2>Made by you</h2><button id="all-lists">Show all</button></div>
+          <div class="shelf"></div>
+        </section>
+        <div class="welcome">
+          <h2>Find your next favorite</h2>
+          <p>Search by song or artist, paste a YouTube link, or pick up where you left off in your library.</p>
+          <div>
+            <button class="primary" id="find"><svg aria-hidden="true"><use href="#magnify"/></svg>Find music</button>
+            <button id="open-library"><svg aria-hidden="true"><use href="#collection"/></svg>Your library</button>
+          </div>
+        </div>
+        <section id="recent" hidden><h2>Jump back in</h2><div class="tracks"></div></section>
+        <div class="section-title"><h2>Genres</h2><button id="browse">Show all</button></div>
+        <div class="genres"></div>
+      </section>
+
+      <section id="discover" hidden>
+        <div id="picks">
+          <h1>Browse all</h1>
+          <h2>Genres</h2>
+          <div class="genres"></div>
+        </div>
+        <h2 id="status" role="status"></h2>
+        <div id="results" class="tracks"></div>
+      </section>
+
+      <section id="library" hidden>
+        <h1>Your Library</h1>
+        <div id="tabs" role="group" aria-label="Library sections">
+          <button data-panel="playlists" aria-pressed="true">Playlists</button>
+          <button data-panel="downloads" aria-pressed="false">Server files</button>
+          <button data-panel="favorites" aria-pressed="false">Liked Songs</button>
+        </div>
+        <section id="playlists">
+          <p id="playlist-state" role="status">Loading playlists…</p>
+          <div class="shelf"></div>
+          <div id="playlist-detail" hidden>
+            <button id="back">← All playlists</button>
+            <div class="section-title">
+              <div><h2></h2><small></small></div>
+              <button id="play-list" class="primary"><svg aria-hidden="true"><use href="#play"/></svg>Play</button>
+            </div>
+            <input id="filter" type="search" placeholder="Find in playlist" aria-label="Find in playlist">
+            <p role="status"></p>
+            <div class="tracks"></div>
+          </div>
+        </section>
+        <section id="downloads" hidden>
+          <p role="status"></p>
+          <div class="tracks"></div>
+        </section>
+        <section id="favorites" hidden>
+          <p id="library-state" role="status"></p>
+          <div id="liked" class="tracks"></div>
+        </section>
+      </section>
+    </main>
+
+    <footer>
+      <div id="player">
+        <div class="controls">
+          <div class="cover"><svg aria-hidden="true"><use href="#note"/></svg><img hidden loading="lazy" alt=""></div>
+          <div class="details"><strong>Choose something to play</strong><small>Your music, your way</small></div>
+          <div class="transport">
+            <button id="previous" aria-label="Previous track" disabled><svg aria-hidden="true"><use href="#skip"/></svg></button>
+            <button id="toggle" aria-label="Play" disabled><svg aria-hidden="true"><use href="#play"/></svg></button>
+            <button id="next" aria-label="Next track" disabled><svg aria-hidden="true"><use href="#skip"/></svg></button>
+          </div>
+        </div>
+        <div class="time">
+          <span id="elapsed">0:00</span>
+          <input id="seek" type="range" aria-label="Seek" min="0" max="1" value="0" step="0.1" disabled>
+          <span id="total">0:00</span>
+        </div>
+        <button class="like" aria-label="Save to Liked Songs" hidden><svg aria-hidden="true"><use href="#heart"/></svg></button>
+        <p role="status" id="notice"></p>
+        <audio preload="none"></audio>
+      </div>
+    </footer>
+  </div>
+
+  <template id="playlist-card">
+    <button class="playlist">
+      <span class="collage"><svg aria-hidden="true"><use href="#collection"/></svg></span>
+      <strong></strong><small></small>
+    </button>
+  </template>
+  <template id="genre">
+    <button><span></span><svg aria-hidden="true"><use href="#note"/></svg></button>
+  </template>
+  <template id="row">
+    <div class="row">
+      <button class="track">
+        <span class="cover"><svg aria-hidden="true"><use href="#note"/></svg><img hidden loading="lazy" alt=""></span>
+        <span class="details"><strong></strong><small></small></span>
+        <span class="length"></span>
+        <svg class="play" aria-hidden="true"><use href="#play"/></svg>
+      </button>
+      <button class="like" aria-label="Save to Liked Songs"><svg aria-hidden="true"><use href="#heart"/></svg></button>
+    </div>
+  </template>
+</body>
+</html>

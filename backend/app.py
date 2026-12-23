@@ -1,8 +1,9 @@
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse, Response
+from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, computed_field
 from typing import List, Optional, Dict
 import os
 import uuid
@@ -25,7 +26,7 @@ from auth_utils import create_access_token, decode_access_token, create_media_to
 from media_files import audio_file_response, validate_path_safety
 from source_security import youtube_url, search_query, streaming_target, VIDEO_ID
 from stream_cache import StreamCache
-from saved_library import normalize_item, validate_identity, clean_thumbnail
+from saved_library import normalize_item, validate_identity, clean_thumbnail, track_library_id
 from listening_history import validate_report
 from recommendation_ranking import ListeningPreferences, safe_track, available, normalized
 from mutagen.mp4 import MP4
@@ -57,6 +58,7 @@ app.add_middleware(
 
 # Initialize download service
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+app.mount("/player", StaticFiles(directory=Path(BASE_DIR) / "player", html=True), name="player")
 DOWNLOADS_DIR = os.path.join(BASE_DIR, "downloads")
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
 
@@ -111,6 +113,7 @@ class SearchRequest(BaseModel):
     query: str
     duration_min: int = 0
     duration_max: float = 600
+    max_results: int = Field(default=3, ge=1, le=20)
 
 
 class DownloadRequest(BaseModel):
@@ -132,6 +135,12 @@ class VideoInfo(BaseModel):
     url: str
     thumbnail: str
 
+    @computed_field
+    @property
+    def library_id(self) -> str:
+        return track_library_id(self.title, self.uploader)
+
+
 class Song(BaseModel):
     id: str
     title: str
@@ -142,6 +151,12 @@ class Song(BaseModel):
     url: Optional[str] = ""
     thumbnail: Optional[str] = ""
     duration: Optional[float] = 0.0
+
+    @computed_field
+    @property
+    def library_id(self) -> str:
+        return track_library_id(self.title, self.artist or "")
+
 
 class Playlist(BaseModel):
     id: str
@@ -214,12 +229,19 @@ def _owned_file(user_id, filename):
     return path
 
 
+def _raw_media_path(request):
+    # Some ASGI transports include the query in raw_path. Split before decoding
+    # so the encoded '?' inside a YouTube link stays part of the token scope.
+    raw = request.scope.get("raw_path")
+    return raw.partition(b"?")[0].decode("ascii") if raw is not None else None
+
+
 def _raw_download_filename(request, fallback, artwork=False):
     """Decode the server's raw path once, preserving literal percent filenames."""
-    raw = request.scope.get("raw_path")
-    if raw is None:
+    path = _raw_media_path(request)
+    if path is None:
         return fallback
-    path = raw.decode("ascii").removeprefix("/downloads/")
+    path = path.removeprefix("/downloads/")
     if artwork:
         path = path.removesuffix("/artwork")
     return unquote(path)
@@ -265,14 +287,14 @@ async def auth_middleware(request: Request, call_next):
     if request.method == "OPTIONS":
         return await call_next(request)
 
-    if path in public_paths:
+    if path in public_paths or path == "/player" or path.startswith("/player/"):
         return await call_next(request)
 
     auth_header = request.headers.get("Authorization", "")
     payload = decode_access_token(auth_header.split(" ", 1)[1]) if auth_header.startswith("Bearer ") else None
     if not payload and request.method in ("GET", "HEAD") and request.query_params.get("media_token"):
         try:
-            encoded_path = request.scope.get("raw_path", path.encode()).decode("ascii")
+            encoded_path = _raw_media_path(request) or path
             payload = decode_media_token(request.query_params["media_token"], _media_path(encoded_path))
         except HTTPException:
             pass
@@ -297,7 +319,11 @@ async def auth_middleware(request: Request, call_next):
 
 
 @app.get("/")
-def read_root():
+def read_root(request: Request, response: Response):
+    # The Flutter connection probe and API clients expect the JSON health check.
+    if "text/html" in request.headers.get("accept", ""):
+        return RedirectResponse("/player/", headers={"Vary": "Accept"})
+    response.headers["Vary"] = "Accept"
     return {"message": "Music Download API", "status": "running"}
 
 
@@ -430,7 +456,8 @@ def search_youtube(request: SearchRequest):
         results = download_service.search_youtube(
             query=query,
             duration_min=request.duration_min,
-            duration_max=request.duration_max
+            duration_max=request.duration_max,
+            max_results=request.max_results,
         )
         return results
     except Exception as e:

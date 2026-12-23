@@ -1,5 +1,56 @@
 # Phone setup and playback checks
 
+## Use the browser player with Linux Mint
+
+Connect the phone and computer to the same trusted home network. Keep the
+computer awake. The browser player uses local HTTP, so use a dedicated myMusic
+password. There is no need to forward a router port or run a public tunnel.
+
+On a fresh Mint 22 installation with Python 3.12, run the following from the
+repository root.
+
+```bash
+sudo apt install python3-venv ffmpeg
+./listen.sh --setup
+```
+
+This installs the Python dependencies, yt-dlp and Deno in `.venv`. When there
+is no existing environment file or signing key, it creates a private
+`backend/.env`. If you already have an environment file, make sure it
+contains `JWT_SECRET_KEY` as described in the [README](../README.md).
+An empty database prompts you to set a myMusic password for your Linux
+username. Existing accounts keep their passwords.
+
+Open the printed address on your phone and sign in. Search for a song or
+paste a single YouTube video link and tap a result. The computer retrieves
+the audio and streams it to the browser. Results from that search play in
+order. Searching again leaves the current queue alone until you pick a track.
+Open **Made by you** or **Library → Playlists** to play a saved playlist.
+Use **Find in playlist** to filter by song, artist or album. **Play** starts
+the filtered list. The player uses saved YouTube links for playlist entries.
+**Library → Server files** plays audio files owned by your account on the server.
+Use the heart to save a song to **Library → Liked Songs** on your account.
+On a shared device, tap your initial and select **Log out**. Background
+playback depends on the phone and browser.
+
+Use Ctrl+C to stop a foreground server. For future sessions run `./listen.sh`
+from the repository root. It binds to the IPv4 address from the default route.
+If a VPN or another network changes that address, select the home network
+explicitly, for example `MYMUSIC_HOST=192.168.1.20 ./listen.sh`. To change
+the port, set `MYMUSIC_PORT`. Bookmark the printed URL if the address is stable.
+
+If the page opens on Mint but times out on your phone, check that neither
+device uses an isolated guest network. Use `ip -4 route` to find the LAN
+subnet and interface, then check `sudo ufw status`. If UFW blocks the port,
+use a [subnet-specific rule](https://ubuntu.com/server/docs/how-to/security/firewalls/).
+Replace the example interface, subnet and port with your own.
+
+```bash
+sudo ufw allow in on wlp4s0 from 192.168.1.0/24 to any port 8000 proto tcp
+```
+
+## Native app
+
 The native phone app uses the existing music backend. It can play completed
 device downloads without the backend. Search, streaming, and new downloads need
 the backend to be reachable.
@@ -28,8 +79,9 @@ not verify iPhone playback.
    Ethernet adapter. Use that address in `http://<PC-IP>:8000`, for example
    `http://192.168.1.20:8000`. The example is not this PC's assigned address.
    `localhost` on the phone refers to the phone, not this PC.
-4. Open that address in the phone's browser. The backend should return
-   `{"message":"Music Download API","status":"running"}`. If it does not,
+4. Open that address in the phone's browser. The myMusic sign-in or search
+   page should appear. API clients still receive the JSON status at `/`.
+   If the page does not open,
    check that the backend is running, both devices share the same LAN, and
    Windows Firewall permits the backend's TCP port 8000 on the private network.
    Do not disable the firewall. Only expose the port to the local subnet for

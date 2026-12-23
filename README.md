@@ -118,6 +118,22 @@ A full-stack application for searching YouTube, downloading music, playing audio
 
 ## Quick Start
 
+### Listen from a phone on the same Wi-Fi
+
+FastAPI serves a small browser player at `/player/`. On Linux Mint 22, run
+these commands from a fresh clone in the repository root.
+
+```bash
+sudo apt install python3-venv ffmpeg
+./listen.sh --setup
+```
+
+Choose a myMusic password when prompted. Open the printed URL on your phone,
+sign in with your Linux username and the new password, then search by song,
+artist, or YouTube video link. Future sessions only need `./listen.sh`.
+The browser player works without Flutter or Spotify credentials.
+See [phone setup](docs/MOBILE_SETUP.md) for firewall and connection checks.
+
 ### Backend Setup
 
 1. Navigate to the backend directory:

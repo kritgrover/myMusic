@@ -1,6 +1,7 @@
 """Saved-library data validation, persistence, and authorization regressions."""
 
 import unittest
+from unittest.mock import patch
 from urllib.parse import quote
 from fastapi.testclient import TestClient
 from isolated_backend import isolated_backend
@@ -33,6 +34,45 @@ class SavedLibraryTests(unittest.TestCase):
         self.assertEqual(self.client.get('/library').status_code, 401)
         self.assertEqual(self.client.put('/library/artists/a', json={'name': 'A'}).status_code, 401)
         self.assertEqual(self.client.delete('/library/artists/a').status_code, 401)
+
+    def test_youtube_search_supplies_the_flutter_liked_song_key(self):
+        video = dict(id="testFixture", title="  My   Sóng 📻  ", uploader=" THE\u00a0 ARTIST ",
+                     url=self.source, duration=200, thumbnail="")
+        other = dict(video, id="fixture0001", url="https://www.youtube.com/watch?v=fixture0001",
+                     title="my sóng 📻", uploader="The Artist")
+        live = dict(other, title="My Sóng 📻 (Live)")
+        with patch.object(self.api.download_service, 'search_youtube', return_value=[video, other, live]):
+            response = self.client.post('/search', json={'query': 'song'}, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        first, alternate, version = response.json()
+        # Flutter hashes the UTF-8 bytes of ["my sóng 📻","the artist"].
+        key = 'track_797edb5161f8fd20b1e5a529f30fae726851e5e0e421c2c2509c443f294deacf'
+        self.assertEqual(first, dict(video, library_id=key))
+        self.assertEqual(alternate['library_id'], key)
+        self.assertNotEqual(version['library_id'], key)
+        saved = self.put('tracks', first['library_id'], {
+            'id': first['id'], 'title': first['title'], 'artist': first['uploader'], 'url': first['url'],
+        })
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()['id'], key)
+        self.assertEqual(saved.json()['source_id'], first['id'])
+
+    def test_playlist_songs_roundtrip_the_flutter_liked_song_key(self):
+        playlist = self.api.db.create_playlist(self.user['id'], 'Imported')
+        path = '/playlists/' + playlist['id']
+        song = dict(id='playlist-row', title='My Sóng 📻', artist='The Artist',
+                    filename='', url=self.source)
+        result = self.client.post(path + '/songs', json=song, headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        key = 'track_797edb5161f8fd20b1e5a529f30fae726851e5e0e421c2c2509c443f294deacf'
+        self.assertEqual(result.json()['songs'][0]['library_id'], key)
+        listed = self.client.get('/playlists', headers=self.headers).json()[playlist['id']]
+        self.assertEqual(listed['songs'][0]['library_id'], key)
+        loaded = self.client.get(path, headers=self.headers).json()['songs'][0]
+        saved = self.put('tracks', loaded['library_id'], song)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()['id'], key)
+        self.assertEqual(saved.json()['source_id'], loaded['id'])
 
     def test_metadata_normalization_preserves_source_and_order(self):
         first = self.put('tracks', 'ordering-one', {'id': 'original-youtube-id', 'title': '  Song one ', 'artist': None, 'url': 'https://youtu.be/testFixture?t=30', 'duration': None})

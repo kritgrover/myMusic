@@ -28,6 +28,7 @@ build/
 backend/downloads/
 backend/temp/
 backend/.cache
+/.cache
 backend/music_app.db
 backend/playlists.json
 backend/covers/

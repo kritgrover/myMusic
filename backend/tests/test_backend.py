@@ -31,8 +31,59 @@ class BackendRegressionTests(unittest.TestCase):
         cls.client.close()
         cls.environment.__exit__(None, None, None)
 
-    def test_health(self):
-        self.assertEqual(self.client.get("/").json()["status"], "running")
+    def test_root_preserves_public_json_probe_and_redirects_browsers(self):
+        with TestClient(self.api.app) as guest:
+            for accept in ("*/*", "application/json"):
+                with self.subTest(accept=accept):
+                    response = guest.get("/", headers={"Accept": accept}, follow_redirects=False)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json(), {"message": "Music Download API", "status": "running"})
+                    self.assertIn("Accept", response.headers["vary"])
+
+            response = guest.get("/", headers={"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
+                                 follow_redirects=False)
+            self.assertTrue(response.is_redirect)
+            self.assertEqual(response.headers["location"], "/player/")
+            self.assertIn("Accept", response.headers["vary"])
+
+    def test_player_assets_are_public_but_api_stays_private(self):
+        with TestClient(self.api.app) as guest:
+            page = guest.get("/player")
+            self.assertEqual(page.status_code, 200)
+            self.assertEqual(page.url.path, "/player/")
+            self.assertIn("text/html", page.headers["content-type"])
+            self.assertIn("<audio", page.text)
+            for asset, mime in (("player.js", "javascript"), ("player.css", "text/css")):
+                with self.subTest(asset=asset):
+                    self.assertIn(asset, page.text)
+                    response = guest.get(page.url.join(asset))
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn(mime, response.headers["content-type"])
+                    self.assertTrue(response.content)
+
+            self.assertEqual(guest.get("/player/app.py").status_code, 404)
+            self.assertEqual(guest.get("/player-other").status_code, 401)
+            self.assertEqual(guest.post("/search", json={"query": "fixture"}).status_code, 401)
+            response = guest.post("/media/authorize", json={"path": "/downloads/fixture.MP3"})
+            self.assertEqual(response.status_code, 401)
+
+    def test_search_forwards_default_and_custom_result_limits(self):
+        cases = (({}, 3), ({"max_results": 8}, 8), ({"max_results": 1}, 1), ({"max_results": 20}, 20))
+        for options, expected in cases:
+            with self.subTest(options=options), patch.object(
+                self.api.download_service, "search_youtube", return_value=[]
+            ) as search:
+                response = self.client.post("/search", json={"query": "fixture", **options})
+                self.assertEqual(response.status_code, 200)
+                search.assert_called_once_with(query="fixture", duration_min=0, duration_max=600, max_results=expected)
+
+    def test_search_rejects_out_of_bounds_limits_before_calling_youtube(self):
+        with patch.object(self.api.download_service, "search_youtube") as search:
+            for limit in (0, 21):
+                with self.subTest(limit=limit):
+                    response = self.client.post("/search", json={"query": "fixture", "max_results": limit})
+                    self.assertEqual(response.status_code, 422)
+            search.assert_not_called()
 
     def test_restart_preserves_artwork_and_ignores_expired_entries(self):
         from database import Database

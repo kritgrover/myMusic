@@ -399,14 +399,23 @@ class PrivateMediaTests(unittest.TestCase):
         process = Mock(pid=12345)
         process.poll.return_value = None
         process.wait.return_value = 1
-        with patch.object(service, '_yt_cmd', return_value=['fixture']), patch.object(download_service.subprocess, 'Popen', return_value=process), patch.object(download_service.subprocess, 'run') as kill:
+        with (patch.object(service, '_yt_cmd', return_value=['fixture']),
+              patch.object(download_service.subprocess, 'Popen', return_value=process),
+              patch.object(download_service.subprocess, 'run') as kill,
+              patch.object(download_service.os, 'killpg', create=True) as kill_group):
             with self.assertRaisesRegex(RuntimeError, 'cache file limit'):
                 service._bounded_stream_process([], self.source, prefix, 5)
+            with patch.object(download_service.time, 'monotonic', side_effect=[0, 181]):
+                with self.assertRaisesRegex(RuntimeError, 'timed out'):
+                    service._bounded_stream_process([], self.source, prefix, 100)
             if download_service.platform.system() == 'Windows':
-                self.assertEqual(kill.call_args.args[0], ['taskkill', '/PID', '12345', '/T', '/F'])
-        with patch.object(service, '_yt_cmd', return_value=['fixture']), patch.object(download_service.subprocess, 'Popen', return_value=process), patch.object(download_service.subprocess, 'run'), patch.object(download_service.time, 'monotonic', side_effect=[0, 181]):
-            with self.assertRaisesRegex(RuntimeError, 'timed out'):
-                service._bounded_stream_process([], self.source, prefix, 100)
+                self.assertEqual(kill.call_count, 2)
+                for call in kill.call_args_list:
+                    self.assertEqual(call.args[0], ['taskkill', '/PID', '12345', '/T', '/F'])
+            else:
+                self.assertEqual(kill_group.call_count, 2)
+                for call in kill_group.call_args_list:
+                    self.assertEqual(call.args, (12345, download_service.signal.SIGKILL))
 
     def test_ytdlp_command_delimits_inputs_and_restricts_extractors(self):
         service = self.api.download_service
