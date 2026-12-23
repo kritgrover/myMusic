@@ -20,6 +20,7 @@ class _Deck extends Fake implements native.AudioPlayer {
   double level = 1;
   bool running = false;
   int starts = 0;
+  bool rejectPlay = false;
   native.ProcessingState processing = native.ProcessingState.idle;
   Completer<void>? seekGate;
   Completer<void>? loadGate;
@@ -90,6 +91,7 @@ class _Deck extends Fake implements native.AudioPlayer {
     running = true;
     starts++;
     states.add(native.PlayerState(true, processing));
+    if (rejectPlay) throw StateError('NotAllowedError');
   }
 
   @override
@@ -244,7 +246,133 @@ void main() {
   final first = '${AppConfig.apiBaseUrl}/downloads/first.mp3';
   final second = '${AppConfig.apiBaseUrl}/downloads/second.mp3';
   final third = '${AppConfig.apiBaseUrl}/downloads/third.mp3';
+  final stream = '${AppConfig.apiBaseUrl}/stream/'
+      '${Uri.encodeComponent('https://www.youtube.com/watch?v=testFixture')}';
   Future<void> settle() => Future<void>.delayed(Duration.zero);
+
+  test(
+      'web streams use signed progressive media and keep the loaded seek position',
+      () async {
+    final engine = _Engine();
+    final deck = _Deck();
+    final resolved = <String>[];
+    final service = AudioPlayerService(
+        webPlayback: true,
+        player: deck,
+        preloadPlayer: _Deck(),
+        scheduledEngine: engine,
+        mediaUrlResolver: (url) async {
+          resolved.add(url);
+          return '$url?media_token=fresh';
+        });
+    addTearDown(service.dispose);
+    await service.playFromUrl('$stream?media_token=expired');
+    expect(service.currentUrl, stream);
+    expect(engine.loaded, isEmpty);
+    expect(deck.loaded.single, '$stream?media_token=fresh');
+    await service.pause();
+    await service.seek(const Duration(seconds: 23));
+    await service.resume();
+    expect(service.isPlaying, isTrue);
+    expect(service.position, const Duration(seconds: 23));
+    expect(resolved, [stream]);
+    expect(deck.loaded, hasLength(1));
+
+    service.restorePaused(stream, position: const Duration(seconds: 31));
+    await service.resume();
+    expect(resolved, [stream, stream]);
+    expect(service.position, const Duration(seconds: 31));
+  });
+
+  test('a blocked browser play leaves a paused deck for an immediate Play tap',
+      () async {
+    final deck = _Deck()..rejectPlay = true;
+    final service = AudioPlayerService(
+        webPlayback: true,
+        player: deck,
+        preloadPlayer: _Deck(),
+        scheduledEngine: _Engine(),
+        mediaUrlResolver: (url) async => '$url?media_token=fresh');
+    addTearDown(service.dispose);
+    final error = service.errorStream.first;
+    await service.playFromUrl(stream);
+    expect(await error, isNot(contains('media_token')));
+    expect(service.isPlaying, isFalse);
+    deck.rejectPlay = false;
+    final resuming = service.resume();
+    expect(deck.starts, 2, reason: 'Start before the user gesture expires.');
+    await resuming;
+    expect(service.isPlaying, isTrue);
+    expect(deck.loaded, hasLength(1));
+  });
+
+  for (final fadeSeconds in [0, 3]) {
+    test('decoded file hands off to progressive stream ($fadeSeconds s fade)',
+        () async {
+      final engine = _Engine();
+      final idle = _Deck();
+      final service = AudioPlayerService(
+          webPlayback: true,
+          player: _Deck(),
+          preloadPlayer: idle,
+          scheduledEngine: engine,
+          mediaUrlResolver: (url) async => '$url?media_token=fresh');
+      addTearDown(service.dispose);
+      final token = Object();
+      final events = <Object>[];
+      service.handoffStream.listen(events.add);
+      await service.playFromUrl(first);
+      await service.prepareNext(stream,
+          token: token, crossfade: Duration(seconds: fadeSeconds));
+      expect(engine.stagedUrls, isEmpty);
+      expect(idle.loaded.single, '$stream?media_token=fresh');
+      expect(idle.running, isFalse);
+      if (fadeSeconds == 0) {
+        engine.completions.add(null);
+      } else {
+        engine.elapsed = const Duration(seconds: 58);
+        engine.positions.add(engine.elapsed);
+      }
+      await settle();
+      expect(events, [token]);
+      expect(service.currentUrl, stream);
+      expect(idle.running, isTrue);
+      expect(engine.running, fadeSeconds > 0);
+      await service.pause();
+      expect(idle.running, isFalse);
+      expect(engine.running, isFalse);
+    });
+  }
+
+  test('stream queue transitions stay progressive and support crossfade',
+      () async {
+    final engine = _Engine();
+    final deck = _Deck();
+    final idle = _Deck();
+    final service = AudioPlayerService(
+        webPlayback: true,
+        player: deck,
+        preloadPlayer: idle,
+        scheduledEngine: engine,
+        mediaUrlResolver: (url) async => '$url?media_token=fresh');
+    addTearDown(service.dispose);
+    final next = stream.replaceFirst('testFixture', 'fixture0002');
+    await service.playFromUrl(stream);
+    await service.prepareNext(next, token: Object());
+    expect(deck.playlist!.children, hasLength(2));
+    deck.advance();
+    await settle();
+    expect(service.currentUrl, next);
+    await service.prepareNext(stream,
+        token: Object(), crossfade: const Duration(seconds: 3));
+    expect(idle.loaded.single, '$stream?media_token=fresh');
+    deck.tick(const Duration(seconds: 58));
+    await settle();
+    expect(service.currentUrl, stream);
+    expect(idle.running, isTrue);
+    expect(engine.loaded, isEmpty);
+    expect(engine.stagedUrls, isEmpty);
+  });
 
   test('interruption ducking preserves user volume through track changes',
       () async {

@@ -69,6 +69,8 @@ class _WebDecode implements ScheduledAudioDecode {
 }
 
 class _WebAudioBackend implements ScheduledAudioBackend {
+  // A touchscreen activates on release, whereas a mouse can activate on press.
+  static const _gestures = ['pointerdown', 'pointerup', 'touchend', 'keydown'];
   final web.AudioContext _context = web.AudioContext();
   late final web.GainNode _master;
   final Set<_WebDecode> _requests = {};
@@ -87,25 +89,28 @@ class _WebAudioBackend implements ScheduledAudioBackend {
         unawaited(resume().catchError((_) {}));
       }
     }).toJS;
-    web.document.addEventListener('pointerdown', _unlockListener,
-        web.AddEventListenerOptions(capture: true));
-    web.document.addEventListener(
-        'keydown', _unlockListener, web.AddEventListenerOptions(capture: true));
+    for (final event in _gestures) {
+      web.document.addEventListener(event, _unlockListener,
+          web.AddEventListenerOptions(capture: true, passive: true));
+    }
   }
   @override
   double get now => _context.currentTime;
   @override
   Future<void> resume() async {
     if (_disposed || _context.state == 'closed') return;
-    await _context.resume().toDart;
+    // Some browsers leave resume() pending until a gesture permits playback.
+    // Return control to the player so it can offer an explicit Play retry.
+    await _context.resume().toDart.timeout(const Duration(seconds: 5));
     if (_context.state == 'running') _removeGestureListeners();
   }
 
   void _removeGestureListeners() {
     if (!_listeningForGesture) return;
     _listeningForGesture = false;
-    web.document.removeEventListener('pointerdown', _unlockListener, true.toJS);
-    web.document.removeEventListener('keydown', _unlockListener, true.toJS);
+    for (final event in _gestures) {
+      web.document.removeEventListener(event, _unlockListener, true.toJS);
+    }
   }
 
   @override

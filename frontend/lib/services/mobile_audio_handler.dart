@@ -11,24 +11,26 @@ import 'auth_http_client.dart';
 import 'player_state_service.dart';
 import 'queue_service.dart';
 
-/// Starts one native media session. The actual audio players continue to belong
+/// Starts one platform media session. The actual audio players continue to belong
 /// to the signed-in account; this handler never creates a second player.
 Future<MobileAudioHandler?> initializeMobileAudio() async {
-  if (kIsWeb ||
-      (defaultTargetPlatform != TargetPlatform.android &&
-          defaultTargetPlatform != TargetPlatform.iOS)) {
+  if (!kIsWeb &&
+      defaultTargetPlatform != TargetPlatform.android &&
+      defaultTargetPlatform != TargetPlatform.iOS) {
     return null;
   }
   if (MobileAudioHandler.instance != null) return MobileAudioHandler.instance;
   MobileAudioHandler? handler;
   try {
-    final session = await AudioSession.instance;
-    await session.configure(const AudioSessionConfiguration.music());
+    // The browser owns audio focus. audio_service_web forwards supported
+    // lock-screen actions to the same account-bound handler as native apps.
+    final session = kIsWeb ? null : await AudioSession.instance;
+    await session?.configure(const AudioSessionConfiguration.music());
     final candidate = MobileAudioHandler(
-      interruptions: session.interruptionEventStream,
-      becomingNoisy: session.becomingNoisyEventStream,
+      interruptions: session?.interruptionEventStream,
+      becomingNoisy: session?.becomingNoisyEventStream,
       deactivateSession: () async {
-        await session.setActive(false);
+        await session?.setActive(false);
       },
     );
     handler = candidate;
@@ -44,13 +46,13 @@ Future<MobileAudioHandler?> initializeMobileAudio() async {
       ),
     );
     MobileAudioHandler.instance = handler;
-    AudioPlayerService.externalInterruptionHandling = true;
+    AudioPlayerService.externalInterruptionHandling = !kIsWeb;
     return handler;
   } catch (_) {
     // A native initialization failure must not prevent login or basic playback.
     // just_audio keeps its own interruption handling when this bridge is absent.
     handler?.dispose();
-    debugPrint('Native media controls could not be initialized.');
+    debugPrint('Media controls could not be initialized.');
     return null;
   }
 }
@@ -145,6 +147,10 @@ class MobileAudioHandler extends BaseAudioHandler with SeekHandler {
 
   Uri? _artUri(String? value) {
     if (value == null || value.isEmpty) return null;
+    // Browser media metadata cannot send authentication headers or read files.
+    if (kIsWeb && (!value.startsWith('https://') || _auth.isBackendUrl(value))) {
+      return null;
+    }
     if (value.startsWith('/')) return Uri.file(value);
     var uri = Uri.tryParse(value);
     if (uri != null && _auth.isBackendUrl(value)) {
