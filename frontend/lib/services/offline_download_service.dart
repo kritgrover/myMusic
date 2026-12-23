@@ -105,8 +105,10 @@ class OfflineDownloadService extends ChangeNotifier {
       return;
     }
     final initialization = _serialized(() async {
+      OfflineStorage? opening;
       try {
         final storage = await _storageFactory(scope);
+        opening = storage;
         if (!_current(generation)) return;
         await storage.cleanTemporaryFiles();
         if (!_current(generation)) return;
@@ -139,8 +141,9 @@ class OfflineDownloadService extends ChangeNotifier {
               .writeIndex(valid.values.map((e) => e.toJson()).toList());
           if (!_current(generation)) return;
         }
-        _storage = storage;
         _api = _apiFactory(backend);
+        _storage = storage;
+        opening = null;
         _tracks.addAll(valid);
         _initialized = true;
         _lastError = null;
@@ -153,6 +156,7 @@ class OfflineDownloadService extends ChangeNotifier {
           _lastError = 'Could not open device downloads: $error';
         }
       } finally {
+        if (opening is OfflineStorageSession) opening.close();
         if (_current(generation)) {
           _initializing = null;
           _notify();
@@ -218,6 +222,11 @@ class OfflineDownloadService extends ChangeNotifier {
     }
     _work.clear();
     _tracks.clear();
+    final storage = _storage;
+    if (storage is OfflineStorageSession) {
+      // Let any in-flight catalog commit finish or roll back before closing.
+      unawaited(_serialized(() async => storage.close()));
+    }
     _storage = null;
     _api = null;
     _scope = null;
@@ -600,9 +609,9 @@ class OfflineDownloadService extends ChangeNotifier {
       check();
       final spotify = ApiService.spotifyTrackId(work.track.originalUrl,
           id: work.track.spotifyId);
-      var track = OfflineTrack(
+      OfflineTrack completedTrack() => OfflineTrack(
         id: work.id,
-        filename: filename,
+        filename: filename!,
         title: work.track.displayTitle,
         artist: work.track.artist,
         album: work.track.album,
@@ -636,7 +645,8 @@ class OfflineDownloadService extends ChangeNotifier {
             await storage.rename(artworkTemp!, artworkPath);
             check();
           }
-          track = track.withPlaylists(work.playlists, work.positions);
+          // Browser artwork URLs need the final blob to exist first.
+          final track = completedTrack();
           await storage.writeIndex([...previous, track.toJson()]);
           if (!active()) {
             await storage.writeIndex(previous);

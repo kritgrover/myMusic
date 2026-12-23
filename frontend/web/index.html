@@ -27,6 +27,15 @@
   </main>
   <script>
     window.addEventListener('flutter-first-frame', () => document.getElementById('loading')?.remove(), { once: true });
+    // Only the dedicated /player/ release bundles its own rendering engine.
+    // HTTP LAN playback and ordinary Flutter previews require no worker.
+    if (window.isSecureContext && 'serviceWorker' in navigator &&
+        document.baseURI === location.origin + '/player/' &&
+        ['/player/', '/player/index.html'].includes(location.pathname)) {
+      navigator.serviceWorker.register('offline-worker.js', { scope: '/player/', updateViaCache: 'none' })
+        .then(registration => registration.active?.postMessage('refresh-shell'))
+        .catch(() => {}); // Online playback also works without offline storage.
+    }
   </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>

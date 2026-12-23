@@ -1,5 +1,6 @@
 import 'offline_storage_stub.dart'
-    if (dart.library.io) 'offline_storage_native.dart' as platform;
+    if (dart.library.io) 'offline_storage_native.dart'
+    if (dart.library.js_interop) 'offline_storage_web.dart' as platform;
 
 typedef OfflineStorageFactory = Future<OfflineStorage> Function(String scope);
 
@@ -16,6 +17,11 @@ class OfflineStoredFile {
 
 class OfflineCancelled implements Exception {
   const OfflineCancelled();
+}
+
+/// Stores with per-session resources release them on account changes.
+abstract interface class OfflineStorageSession implements OfflineStorage {
+  void close();
 }
 
 abstract class OfflineStorage {

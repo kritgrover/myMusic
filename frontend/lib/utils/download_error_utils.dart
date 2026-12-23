@@ -25,6 +25,15 @@ String downloadFailureMessage(Object? error) {
       detail.contains('no matching')) {
     return 'No matching recording was found. Choose a source and retry.';
   }
+  if (detail.contains('browser downloads are limited')) {
+    return 'This file exceeds the 64 MiB browser limit. You can still stream it.';
+  }
+  if (detail.contains('512 mib browser library')) {
+    return 'Your 512 MiB browser library is full. Remove a local copy and retry.';
+  }
+  if (detail.contains('browser storage changed')) {
+    return 'Reload the player to refresh your local library and retry.';
+  }
   if (detail.contains('no space left') ||
       detail.contains('not enough space') ||
       detail.contains('disk is full') ||
