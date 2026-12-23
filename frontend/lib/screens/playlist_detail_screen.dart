@@ -57,6 +57,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   late Playlist _playlist;
   bool _isLoading = false;
   bool _showAddSongs = false;
+  String? _filter;
   PlaylistSortOption _sortOption = PlaylistSortOption.defaultOrder;
   late final ApiService _apiService = widget.apiService ?? ApiService();
   final Map<String, String> _confirmedDownloads = {};
@@ -185,7 +186,12 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
 
   // Get sorted tracks based on current sort option
   List<PlaylistTrack> get _sortedTracks {
-    final tracks = List<PlaylistTrack>.from(_playlist.tracks);
+    final query = _filter?.trim().toLowerCase() ?? '';
+    final tracks = _playlist.tracks.where((track) {
+      if (query.isEmpty) return true;
+      return [track.title, track.artist, track.album]
+          .any((text) => text?.toLowerCase().contains(query) ?? false);
+    }).toList();
 
     switch (_sortOption) {
       case PlaylistSortOption.defaultOrder:
@@ -782,9 +788,12 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       await _downloadOffline();
       return;
     }
-    // Find all tracks that need to be downloaded
+    await _prepareOnServer();
+  }
+
+  Future<void> _prepareOnServer() async {
     final tracksToDownload =
-        _playlist.tracks.where((track) => !_isTrackDownloaded(track)).toList();
+        _playlist.tracks.where((track) => track.filename.isEmpty).toList();
 
     if (tracksToDownload.isEmpty) {
       if (mounted) {
@@ -893,13 +902,15 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   }
 
   Future<void> _queuePlaylist(
-      {required bool play, bool shuffle = false}) async {
+      {required bool play, bool shuffle = false, int start = 0}) async {
     if (!_canQueue) return;
     final tracks = _sortedTracks;
     if (tracks.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Playlist is empty'),
+        SnackBar(
+          content: Text(_playlist.tracks.isEmpty
+              ? 'Playlist is empty'
+              : 'No matching songs'),
           backgroundColor: Colors.red,
           behavior: SnackBarBehavior.floating,
         ),
@@ -921,7 +932,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         loadStreamingUrl: loader,
       );
       if (play) {
-        await queue.playItem(0, widget.playerStateService);
+        await queue.playItem(start, widget.playerStateService);
       }
       if (!mounted) return;
       await widget.recentlyPlayedService?.addPlaylist(
@@ -972,8 +983,14 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     final tracks = _sortedTracks;
     return LayoutBuilder(builder: (context, constraints) {
       // The library, player and keyboard can leave only part of the screen.
-      final compact = constraints.maxWidth < 600 || constraints.maxHeight < 420;
-      final header = compact ? _compactHeader(context) : _wideHeader(context);
+      final compact = _filter != null ||
+          constraints.maxWidth < 600 ||
+          constraints.maxHeight < 420;
+      final header = _filter != null
+          ? _searchHeader(context)
+          : compact
+              ? _compactHeader(context)
+              : _wideHeader(context);
       return CustomScrollView(
         slivers: [
           if (constraints.maxHeight >= 160)
@@ -981,7 +998,14 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
           else
             SliverToBoxAdapter(child: header),
           if (compact) SliverToBoxAdapter(child: _compactControls()),
-          if (tracks.isEmpty)
+          if (tracks.isEmpty && _playlist.tracks.isNotEmpty)
+            const SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.all(16),
+                child: Center(child: Text('No matching songs')),
+              ),
+            )
+          else if (tracks.isEmpty)
             SliverFillRemaining(
                 hasScrollBody: false, child: _emptyPlaylist(context))
           else
@@ -990,13 +1014,38 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
               sliver: SliverList.builder(
                 itemCount: tracks.length,
                 itemBuilder: (context, index) =>
-                    _trackRow(context, tracks[index], compact),
+                    _trackRow(context, tracks[index], compact, index),
               ),
             ),
         ],
       );
     });
   }
+
+  Widget _findButton() => IconButton(
+        tooltip: 'Find in playlist',
+        icon: const Icon(Icons.search),
+        onPressed: () => setState(() => _filter = ''),
+      );
+
+  Widget _searchHeader(BuildContext context) => Material(
+        color: Theme.of(context).colorScheme.surface,
+        child: TextFormField(
+          autofocus: true,
+          initialValue: _filter,
+          textInputAction: TextInputAction.search,
+          onChanged: (value) => setState(() => _filter = value),
+          decoration: InputDecoration(
+            hintText: 'Find in playlist',
+            prefixIcon: const Icon(Icons.search),
+            suffixIcon: IconButton(
+              tooltip: 'Close playlist search',
+              icon: const Icon(Icons.close),
+              onPressed: () => setState(() => _filter = null),
+            ),
+          ),
+        ),
+      );
 
   Widget _backButton(BuildContext context) {
     if (widget.onBack != null) {
@@ -1048,6 +1097,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                 ],
               ),
             ),
+            if (_playlist.tracks.isNotEmpty) _findButton(),
             PopupMenuButton<VoidCallback>(
               tooltip: 'More playlist actions',
               onSelected: (action) => action(),
@@ -1067,11 +1117,10 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                   PopupMenuItem(
                       value: _addPlaylistToQueue,
                       child: const Text('Add playlist to queue')),
-                if (!_offline.isSupported)
-                  PopupMenuItem(
-                    value: _downloadUndownloadedTracks,
-                    child: Text(_downloadLabel),
-                  ),
+                PopupMenuItem(
+                  value: _prepareOnServer,
+                  child: const Text('Prepare missing tracks on server'),
+                ),
               ],
             ),
           ],
@@ -1206,6 +1255,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                           runSpacing: 4,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
+                            if (_playlist.tracks.isNotEmpty) _findButton(),
                             TextButton.icon(
                               onPressed: _addSongs,
                               icon: const Icon(Icons.add, size: 18),
@@ -1381,7 +1431,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         ),
       );
 
-  Widget _trackRow(BuildContext context, PlaylistTrack track, bool compact) {
+  Widget _trackRow(
+      BuildContext context, PlaylistTrack track, bool compact, int index) {
     final primaryColor = Theme.of(context).colorScheme.primary;
     final surfaceHover = Theme.of(context).colorScheme.surfaceVariant;
     final String? playingUrl = widget.playerStateService?.currentTrackUrl;
@@ -1399,7 +1450,9 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
               : Colors.transparent,
           borderRadius: BorderRadius.circular(8),
           child: InkWell(
-            onTap: () => _playTrack(track),
+            onTap: () => compact && _canQueue
+                ? _queuePlaylist(play: true, start: index)
+                : _playTrack(track),
             borderRadius: BorderRadius.circular(8),
             hoverColor: surfaceHover,
             child: Padding(

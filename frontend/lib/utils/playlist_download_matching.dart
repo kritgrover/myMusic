@@ -8,13 +8,24 @@ List<PlaylistTrack> matchPlaylistDownloads(
   List<DownloadedFile> files, {
   Map<String, String> confirmedDownloads = const {},
 }) {
-  final filenames = files.map((file) => file.filename).toSet();
+  final byName = {for (final file in files) file.filename: file};
+  String normalized(String? value) => value?.trim().toLowerCase() ?? '';
+  bool conflicts(String? a, String? b) =>
+      normalized(a).isNotEmpty &&
+      normalized(b).isNotEmpty &&
+      normalized(a) != normalized(b);
   return tracks.map((track) {
     final confirmed = confirmedDownloads[track.id];
-    var filename = confirmed != null && filenames.contains(confirmed)
-        ? confirmed
-        : track.filename;
-    if (filename.isEmpty || !filenames.contains(filename)) {
+    final verified = confirmed != null && byName.containsKey(confirmed);
+    var filename = verified ? confirmed : track.filename;
+    final existing = byName[filename];
+    // Imported lists can point to an unrelated file. Prefer the saved video
+    // when both artist and title contradict the tags and no job confirmed it.
+    if (existing == null ||
+        (!verified &&
+            ApiService.canonicalYouTubeSource(track.url) != null &&
+            conflicts(track.title, existing.title) &&
+            conflicts(track.artist, existing.artist))) {
       filename = '';
       final title = track.title.trim().toLowerCase();
       final artist = (track.artist ?? '').trim().toLowerCase();

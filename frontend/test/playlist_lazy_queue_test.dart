@@ -117,7 +117,8 @@ void main() {
           (index) => PlaylistTrack(
                 id: '$index',
                 title: 'Song $index',
-                artist: 'An artist',
+                artist: index == 12 ? 'North' : 'An artist',
+                album: index == 12 || index == 13 ? 'Sunrise' : null,
                 duration: 180,
                 spotifyId: '1234567890123456789012',
                 filename: index == 1 ? 'saved.mp3' : '',
@@ -139,6 +140,36 @@ void main() {
     ));
     await tester.pumpAndSettle();
   }
+
+  testWidgets('phone playlist search queues only matches from the tapped song',
+      (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await show(tester);
+    await tester.tap(find.byTooltip('Find in playlist'));
+    await tester.pumpAndSettle();
+    final field = find.byType(TextFormField);
+    await tester.enterText(field, 'missing');
+    await tester.pumpAndSettle();
+    expect(find.text('No matching songs'), findsOneWidget);
+    await tester.enterText(field, 'north');
+    await tester.pumpAndSettle();
+    expect(find.text('Song 12'), findsOneWidget);
+    expect(find.text('Song 13'), findsNothing);
+    await tester.enterText(field, ' SUNRISE ');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Song 13'));
+    await tester.pumpAndSettle();
+    expect(queue.queueLength, 2);
+    expect(queue.currentIndex, 1);
+    expect(player.streams, ['Song 13']);
+    await tester.tap(find.byTooltip('Close playlist search'));
+    await tester.pumpAndSettle();
+    expect(find.text('Song 0'), findsOneWidget);
+    expect(queue.queueLength, 2);
+  });
 
   testWidgets('play queues all metadata and only waits for the first recording',
       (tester) async {
