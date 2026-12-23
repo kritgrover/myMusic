@@ -18,6 +18,19 @@ void main() {
         contains('not enough available storage'));
   });
 
+  test('browser storage errors explain the available action', () {
+    expect(
+        downloadFailureMessage(
+            'Browser downloads are limited to 64 MiB per file.'),
+        contains('stream'));
+    expect(
+        downloadFailureMessage(
+            'Not enough space in the 512 MiB browser library.'),
+        contains('Remove a local copy'));
+    expect(downloadFailureMessage('Browser storage changed or is unavailable.'),
+        contains('Reload'));
+  });
+
   test('expired authentication gives a sign-in action', () {
     expect(downloadFailureMessage('Audio download failed (401).'),
         contains('Sign in again'));

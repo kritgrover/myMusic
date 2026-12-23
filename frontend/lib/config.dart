@@ -1,6 +1,9 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:shared_preferences/shared_preferences.dart';
 
 class AppConfig {
+  // A phone loading the hosted player must contact the machine serving it.
+  // Standalone builds can still choose a server at build time or on sign-in.
   static const defaultApiBaseUrl = String.fromEnvironment(
     'API_BASE_URL',
     defaultValue: 'http://localhost:8000',
@@ -8,7 +11,11 @@ class AppConfig {
   static const _serverKey = 'music_server_url_v1';
   static String? _server;
 
-  static String get apiBaseUrl => _server ?? defaultApiBaseUrl;
+  static String get apiBaseUrl =>
+      _server ??
+      (kIsWeb && !const bool.hasEnvironment('API_BASE_URL')
+          ? Uri.base.origin
+          : defaultApiBaseUrl);
 
   static Future<void> initialize() async {
     final prefs = await SharedPreferences.getInstance();

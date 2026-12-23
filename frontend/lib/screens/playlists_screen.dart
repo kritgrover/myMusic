@@ -6,7 +6,6 @@ import '../models/playlist.dart';
 import '../services/player_state_service.dart';
 import '../services/queue_service.dart';
 import '../services/recently_played_service.dart';
-import '../config.dart';
 import '../widgets/empty_state_widget.dart';
 import '../widgets/gradient_section_header.dart';
 import 'playlist_detail_screen.dart';
@@ -272,16 +271,6 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
     }
   }
 
-  String? _getCoverImageUrl(Playlist playlist) {
-    if (playlist.coverImage == null) return null;
-    if (playlist.coverImage!.startsWith('http://') ||
-        playlist.coverImage!.startsWith('https://')) {
-      return playlist.coverImage;
-    }
-    // Local cover image
-    return '${AppConfig.apiBaseUrl}${playlist.coverImage}';
-  }
-
   void _showPlaylistDetail(Playlist playlist) {
     _detailRequestId++;
     setState(() {
@@ -316,18 +305,168 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
 
     // Otherwise show the playlists list
     final filteredPlaylists = _filteredPlaylists;
-    final hasPlaylists = _playlists.isNotEmpty;
-    final hasFilteredResults = filteredPlaylists.isNotEmpty;
-    final primaryColor = Theme.of(context).colorScheme.primary;
-    final surfaceHover = Theme.of(context).colorScheme.surfaceVariant;
+    return LayoutBuilder(builder: (context, constraints) {
+      final compact = constraints.maxWidth < 600;
+      final header = _header(context, filteredPlaylists.length, compact);
+      return RefreshIndicator(
+        onRefresh: _loadPlaylists,
+        child: CustomScrollView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            if (compact || constraints.maxHeight < 400)
+              SliverToBoxAdapter(child: header)
+            else
+              PinnedHeaderSliver(child: header),
+            if (_isLoading || _loadError != null || filteredPlaylists.isEmpty)
+              SliverFillRemaining(hasScrollBody: false, child: _status())
+            else
+              SliverPadding(
+                padding: ResponsiveUtils.responsiveHorizontalPadding(context),
+                sliver: SliverList.separated(
+                  itemCount: filteredPlaylists.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 12),
+                  itemBuilder: (context, index) {
+                    final playlist = filteredPlaylists[index];
+                    final colors = Theme.of(context).colorScheme;
+                    return _PlaylistCard(
+                      playlist: playlist,
+                      coverImageUrl: _playlistService.coverImageUrl(playlist),
+                      primaryColor: colors.primary,
+                      surfaceHover: colors.surfaceVariant,
+                      onTap: () => _showPlaylistDetail(playlist),
+                      onDelete: () => _deletePlaylist(playlist),
+                    );
+                  },
+                ),
+              ),
+          ],
+        ),
+      );
+    });
+  }
 
-    return Column(
+  Widget _status() {
+    if (_isLoading) return const Center(child: CircularProgressIndicator());
+    if (_loadError != null) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(_loadError!, textAlign: TextAlign.center),
+            const SizedBox(height: 12),
+            TextButton.icon(
+              onPressed: _loadPlaylists,
+              icon: const Icon(Icons.refresh),
+              label: const Text('Retry'),
+            ),
+          ],
+        ),
+      );
+    }
+    if (_playlists.isEmpty) {
+      return EmptyStateWidget(
+        icon: Icons.playlist_add_outlined,
+        title: 'No playlists yet',
+        subtitle: 'Create a playlist to organize your music.',
+        onAction: _createPlaylist,
+        actionLabel: 'Create Your First Playlist',
+      );
+    }
+    return const EmptyStateWidget(
+      icon: Icons.search_off,
+      title: 'No results found',
+      subtitle: 'Try a different search term.',
+    );
+  }
+
+  Widget _header(BuildContext context, int count, bool compact) {
+    final search = TextField(
+      controller: _searchController,
+      decoration: InputDecoration(
+        isDense: compact,
+        hintText: 'Search playlists, songs, or artists',
+        prefixIcon: const Icon(Icons.search, size: 24),
+        suffixIcon: _searchController.text.isNotEmpty
+            ? IconButton(
+                icon: const Icon(Icons.clear, size: 20),
+                tooltip: 'Clear playlist search',
+                onPressed: () {
+                  _searchController.clear();
+                },
+              )
+            : null,
+      ),
+    );
+    final controls = Row(
       children: [
-        Padding(
-          padding: ResponsiveUtils.responsivePadding(context),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
+        Expanded(
+          child: Text(
+            '$count ${count == 1 ? 'playlist' : 'playlists'}',
+            style: compact
+                ? Theme.of(context).textTheme.titleMedium
+                : Theme.of(context).textTheme.bodySmall,
+          ),
+        ),
+        PopupMenuButton<_PlaylistSort>(
+          tooltip: 'Sort playlists',
+          initialValue: _sort,
+          onSelected: (sort) => setState(() => _sort = sort),
+          itemBuilder: (_) => const [
+            PopupMenuItem(
+                value: _PlaylistSort.recentlyUpdated,
+                child: Text('Recently updated')),
+            PopupMenuItem(
+                value: _PlaylistSort.alphabetical, child: Text('Alphabetical')),
+            PopupMenuItem(
+                value: _PlaylistSort.trackCount, child: Text('Most tracks')),
+          ],
+          icon: compact ? const Icon(Icons.sort) : null,
+          child: compact
+              ? null
+              : Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(switch (_sort) {
+                        _PlaylistSort.recentlyUpdated => 'Recently updated',
+                        _PlaylistSort.alphabetical => 'Alphabetical',
+                        _PlaylistSort.trackCount => 'Most tracks',
+                      }),
+                      const SizedBox(width: 8),
+                      const Icon(Icons.sort, size: 20),
+                    ],
+                  ),
+                ),
+        ),
+        IconButton(
+          tooltip: 'Refresh playlists',
+          onPressed: _isLoading ? null : _loadPlaylists,
+          icon: const Icon(Icons.refresh),
+        ),
+        if (compact)
+          IconButton.filled(
+            tooltip: 'New Playlist',
+            onPressed: _createPlaylist,
+            icon: const Icon(Icons.add),
+          ),
+      ],
+    );
+
+    return Material(
+      color: Theme.of(context).scaffoldBackgroundColor,
+      child: Padding(
+        padding: ResponsiveUtils.responsivePadding(context),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (compact) ...[
+              controls,
+              const SizedBox(height: 8),
+              search,
+            ] else ...[
               GradientSectionHeader(
                 title: 'Playlists',
                 showGradientBar: true,
@@ -338,130 +477,13 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
                 ),
               ),
               const SizedBox(height: 20),
-              TextField(
-                controller: _searchController,
-                decoration: InputDecoration(
-                  hintText: 'Search playlists, songs, or artists',
-                  prefixIcon: const Icon(Icons.search, size: 24),
-                  suffixIcon: _searchController.text.isNotEmpty
-                      ? IconButton(
-                          icon: const Icon(Icons.clear, size: 20),
-                          tooltip: 'Clear playlist search',
-                          onPressed: () {
-                            _searchController.clear();
-                          },
-                        )
-                      : null,
-                ),
-              ),
+              search,
               const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      '${filteredPlaylists.length} ${filteredPlaylists.length == 1 ? 'playlist' : 'playlists'}',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ),
-                  PopupMenuButton<_PlaylistSort>(
-                    tooltip: 'Sort playlists',
-                    initialValue: _sort,
-                    onSelected: (sort) => setState(() => _sort = sort),
-                    itemBuilder: (_) => const [
-                      PopupMenuItem(
-                          value: _PlaylistSort.recentlyUpdated,
-                          child: Text('Recently updated')),
-                      PopupMenuItem(
-                          value: _PlaylistSort.alphabetical,
-                          child: Text('Alphabetical')),
-                      PopupMenuItem(
-                          value: _PlaylistSort.trackCount,
-                          child: Text('Most tracks')),
-                    ],
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 12),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(switch (_sort) {
-                            _PlaylistSort.recentlyUpdated => 'Recently updated',
-                            _PlaylistSort.alphabetical => 'Alphabetical',
-                            _PlaylistSort.trackCount => 'Most tracks',
-                          }),
-                          const SizedBox(width: 8),
-                          const Icon(Icons.sort, size: 20),
-                        ],
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'Refresh playlists',
-                    onPressed: _isLoading ? null : _loadPlaylists,
-                    icon: const Icon(Icons.refresh),
-                  ),
-                ],
-              ),
+              controls,
             ],
-          ),
+          ],
         ),
-        Expanded(
-          child: _isLoading
-              ? const Center(child: CircularProgressIndicator())
-              : _loadError != null
-                  ? Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(_loadError!, textAlign: TextAlign.center),
-                          const SizedBox(height: 12),
-                          TextButton.icon(
-                            onPressed: _loadPlaylists,
-                            icon: const Icon(Icons.refresh),
-                            label: const Text('Retry'),
-                          ),
-                        ],
-                      ),
-                    )
-                  : !hasPlaylists
-                      ? EmptyStateWidget(
-                          icon: Icons.playlist_add_outlined,
-                          title: 'No playlists yet',
-                          subtitle: 'Create a playlist to organize your music.',
-                          onAction: _createPlaylist,
-                          actionLabel: 'Create Your First Playlist',
-                        )
-                      : !hasFilteredResults
-                          ? EmptyStateWidget(
-                              icon: Icons.search_off,
-                              title: 'No results found',
-                              subtitle: 'Try a different search term.',
-                            )
-                          : RefreshIndicator(
-                              onRefresh: _loadPlaylists,
-                              child: ListView.separated(
-                                physics: const AlwaysScrollableScrollPhysics(),
-                                padding:
-                                    ResponsiveUtils.responsiveHorizontalPadding(
-                                        context),
-                                itemCount: filteredPlaylists.length,
-                                separatorBuilder: (context, index) =>
-                                    const SizedBox(height: 12),
-                                itemBuilder: (context, index) {
-                                  final playlist = filteredPlaylists[index];
-                                  return _PlaylistCard(
-                                    playlist: playlist,
-                                    coverImageUrl: _getCoverImageUrl(playlist),
-                                    primaryColor: primaryColor,
-                                    surfaceHover: surfaceHover,
-                                    onTap: () => _showPlaylistDetail(playlist),
-                                    onDelete: () => _deletePlaylist(playlist),
-                                  );
-                                },
-                              ),
-                            ),
-        ),
-      ],
+      ),
     );
   }
 }
@@ -546,7 +568,8 @@ class _PlaylistCardState extends State<_PlaylistCard> {
                                       fit: StackFit.expand,
                                       children: [
                                         Image.network(
-                                          AuthHttpClient.shared.cacheScopedUrl(widget.coverImageUrl!),
+                                          AuthHttpClient.shared.cacheScopedUrl(
+                                              widget.coverImageUrl!),
                                           headers: AuthHttpClient.shared
                                               .authHeadersForUrl(
                                                   widget.coverImageUrl!),
@@ -619,9 +642,13 @@ class _PlaylistCardState extends State<_PlaylistCard> {
                                   .withOpacity(0.5),
                             ),
                             const SizedBox(width: 4),
-                            Text(
-                              '${widget.playlist.tracks.length} ${widget.playlist.tracks.length == 1 ? 'track' : 'tracks'}',
-                              style: Theme.of(context).textTheme.bodySmall,
+                            Flexible(
+                              child: Text(
+                                '${widget.playlist.tracks.length} ${widget.playlist.tracks.length == 1 ? 'track' : 'tracks'}',
+                                style: Theme.of(context).textTheme.bodySmall,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                           ],
                         ),

@@ -6,32 +6,46 @@ Connect the phone and computer to the same trusted home network. Keep the
 computer awake. The browser player uses local HTTP, so use a dedicated myMusic
 password. There is no need to forward a router port or run a public tunnel.
 
-On a fresh Mint 22 installation with Python 3.12, run the following from the
-repository root.
+On Mint 22 with Python 3.12, install the Flutter SDK for Linux on the computer
+and add its `bin` directory to your path. The build script also looks in
+`~/.local/opt/flutter/bin`. Run these commands from the repository root.
 
 ```bash
 sudo apt install python3-venv ffmpeg
+./build-player.sh
 ./listen.sh --setup
 ```
 
-This installs the Python dependencies, yt-dlp and Deno in `.venv`. When there
+The build script resolves Flutter packages and bundles the full app, including
+its rendering engine, in `frontend/build/phone`. Rerun the build after pulling
+frontend changes. Restart the backend after the first build. Without that
+build, `/player/` opens the lightweight browser player. You can always visit
+`/lite/` for that version. The two players have separate sign-ins and playback
+queues, and share your server library.
+
+`./listen.sh --setup` installs Python dependencies, yt-dlp and Deno in `.venv`. When there
 is no existing environment file or signing key, it creates a private
 `backend/.env`. If you already have an environment file, make sure it
 contains `JWT_SECRET_KEY` as described in the [README](../README.md).
 An empty database prompts you to set a myMusic password for your Linux
 username. Existing accounts keep their passwords.
 
-Open the printed address on your phone and sign in. Search for a song or
-paste a single YouTube video link and tap a result. The computer retrieves
-the audio and streams it to the browser. Results from that search play in
-order. Searching again leaves the current queue alone until you pick a track.
-Open **Made by you** or **Library → Playlists** to play a saved playlist.
-Use **Find in playlist** to filter by song, artist or album. **Play** starts
-the filtered list. The player uses saved YouTube links for playlist entries.
-**Library → Server files** plays audio files owned by your account on the server.
-Use the heart to save a song to **Library → Liked Songs** on your account.
-On a shared device, tap your initial and select **Log out**. Background
-playback depends on the phone and browser.
+Open the printed address on your phone and sign in. The full app uses that
+server automatically unless you previously chose another server. For a
+separately hosted web preview, supply `--dart-define=API_BASE_URL=...` or
+use **Change server** on the login screen.
+
+- Search for a song or paste a YouTube video link and tap Play. The computer
+  retrieves the audio and the phone can seek using range requests.
+- Use **Home** for discovery preferences, artist picks and recommendations.
+  Your account menu opens profile, friends and sign-out controls.
+- In **Your Library**, swipe across the categories to see albums, artists
+  and device downloads. Tap **+** to create a playlist or import a CSV.
+  Open a playlist and use its search icon to filter by title, artist or
+  album. Play, Shuffle and queue actions use the matching tracks.
+- Tap the current song to open the full player. The queue and more menus
+  offer playback options, lyrics and track actions. Background playback
+  and lock-screen controls depend on the browser and phone.
 
 Use Ctrl+C to stop a foreground server. For future sessions run `./listen.sh`
 from the repository root. It binds to the IPv4 address from the default route.
@@ -48,6 +62,22 @@ Replace the example interface, subnet and port with your own.
 ```bash
 sudo ufw allow in on wlp4s0 from 192.168.1.0/24 to any port 8000 proto tcp
 ```
+
+## Browser storage and offline launch
+
+**Server files** are stored on the computer. Use **Save on this device** or
+**Download for offline** for local copies in the full browser player. Keep
+the page open during transfers. Browser storage is scoped to the page origin,
+server and signed-in account. Each file can be up to 64 MiB, with a 512 MiB
+library limit including artwork. Browser quotas can be smaller. Clearing
+site data or browser eviction can remove these copies. Signing out releases
+playback access and keeps downloads for the next sign-in to the same account.
+
+Over ordinary LAN HTTP, keep the page open to play saved songs when the server
+is unavailable. Reloading the page needs a connection. On HTTPS or localhost,
+supported browsers can also reopen the player offline after a successful
+online visit. The offline worker caches only the public app files. Private
+media, API responses and account credentials are excluded from its cache.
 
 ## Native app
 

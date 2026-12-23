@@ -95,7 +95,7 @@ A full-stack application for searching YouTube, downloading music, playing audio
 - 📄 **CSV Import**: Import playlists from CSV files with automatic YouTube search
 
 ### Library and Player Experience
-- Native apps have **Your Library → On this device** for audio stored on the current phone or computer. Use **Save on this device** from Server files, **Download for offline** on a playlist, or Download from catalog/search track actions.
+- **Your Library → On this device** holds audio stored on the current phone or computer. Use **Save on this device** from Server files, **Download for offline** on a playlist, or Download from catalog/search track actions.
 - Completed device downloads include persistent track metadata, playlist membership/order, and available artwork. Search and play this collection without the backend; removing a device copy keeps the server copy and account library intact.
 - Device playback checks local files before requesting server media authorization. Queues and playback history retain canonical track references, while local storage is isolated by account and backend.
 - A previously signed-in account can reopen its offline library during network outages. Explicitly rejected credentials still require signing in again.
@@ -106,7 +106,7 @@ A full-stack application for searching YouTube, downloading music, playing audio
 - The offline library opens from its catalog and lightweight file checks. Full
   integrity checks run in the background; a selected track is verified before
   playback. Large native files are hashed away from the main UI thread.
-- This first offline implementation transfers while the app is running, with progress, cancellation and retry. Interrupted files are never listed as complete. OS-managed mobile background downloads, automatic playlist synchronization, Wi-Fi-only rules and file export are follow-up work. Browser builds continue to use server downloads and do not claim device-offline support.
+- Transfers run while the app is open and support progress, cancellation and retry. Interrupted files are never listed as complete. Web downloads use browser storage with a 64 MiB file limit and 512 MiB per server and account. On ordinary LAN HTTP, keep the tab open for offline playback. See [browser storage and offline launch](docs/MOBILE_SETUP.md#browser-storage-and-offline-launch).
 - Liked Songs, saved albums, and followed artists persist in your account. Save from track rows or the player, then search, sort, and play your collection in Your Library.
 - Saving the same song from different screens shares one like; failed saves are rolled back with a retryable error.
 - Private audio and embedded artwork are restricted to their owner's account. Browser playback uses short-lived, file-scoped media links that are never stored in playback history.
@@ -152,18 +152,22 @@ A full-stack application for searching YouTube, downloading music, playing audio
 
 ### Listen from a phone on the same Wi-Fi
 
-FastAPI serves a small browser player at `/player/`. On Linux Mint 22, run
-these commands from a fresh clone in the repository root.
+FastAPI can serve the same Flutter app as the desktop client at `/player/`.
+With the Flutter SDK on your path, run these commands from the repository
+root on Linux Mint 22.
 
 ```bash
 sudo apt install python3-venv ffmpeg
+./build-player.sh
 ./listen.sh --setup
 ```
 
-Choose a myMusic password when prompted. Open the printed URL on your phone,
-sign in with your Linux username and the new password, then search by song,
-artist, or YouTube video link. Future sessions only need `./listen.sh`.
-The browser player works without Flutter or Spotify credentials.
+Open the printed URL and sign in with your existing myMusic account. An empty
+database prompts you to create a password for your Linux username. Search by
+song, artist or YouTube video link. Future sessions only need `./listen.sh`.
+Without Flutter, skip the build step to use the lightweight player. That
+version is always available at `/lite/`. Spotify credentials are optional for
+YouTube playback.
 See [phone setup](docs/MOBILE_SETUP.md) for firewall and connection checks.
 
 ### Backend Setup
@@ -265,7 +269,7 @@ flutter run
 For a local browser session:
 
 ```bash
-flutter run -d web-server --web-hostname 127.0.0.1 --web-port 8080
+flutter run -d web-server --web-hostname 127.0.0.1 --web-port 8080 --dart-define=API_BASE_URL=http://127.0.0.1:8000
 ```
 
 ## Configuration
@@ -635,6 +639,7 @@ Run frontend checks from `frontend/`:
 
 ```bash
 flutter test
+flutter test --platform chrome test/offline_storage_web_test.dart
 flutter analyze
 flutter build web
 ```

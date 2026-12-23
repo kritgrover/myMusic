@@ -46,12 +46,29 @@ class BackendRegressionTests(unittest.TestCase):
             self.assertEqual(response.headers["location"], "/player/")
             self.assertIn("Accept", response.headers["vary"])
 
+    def test_player_only_selects_a_complete_phone_build(self):
+        build = self.root / "phone"
+        build.mkdir()
+        self.assertEqual(self.api.player_directory(build), self.api.LITE_PLAYER)
+        (build / "index.html").write_text("<html></html>")
+        self.assertEqual(self.api.player_directory(build), self.api.LITE_PLAYER)
+        (build / "flutter_bootstrap.js").write_text("// bootstrap")
+        self.assertEqual(self.api.player_directory(build), build)
+
     def test_player_assets_are_public_but_api_stays_private(self):
         with TestClient(self.api.app) as guest:
             page = guest.get("/player")
             self.assertEqual(page.status_code, 200)
             self.assertEqual(page.url.path, "/player/")
             self.assertIn("text/html", page.headers["content-type"])
+            self.assertEqual(page.headers["cache-control"], "no-cache")
+            if self.api.player_directory(self.api.PHONE_BUILD) == self.api.LITE_PLAYER:
+                self.assertIn("<audio", page.text)
+            else:
+                self.assertIn('<base href="/player/">', page.text)
+                self.assertEqual(guest.get("/player/flutter_bootstrap.js").status_code, 200)
+            page = guest.get("/lite")
+            self.assertEqual(page.url.path, "/lite/")
             self.assertIn("<audio", page.text)
             for asset, mime in (("player.js", "javascript"), ("player.css", "text/css")):
                 with self.subTest(asset=asset):
@@ -63,6 +80,8 @@ class BackendRegressionTests(unittest.TestCase):
 
             self.assertEqual(guest.get("/player/app.py").status_code, 404)
             self.assertEqual(guest.get("/player-other").status_code, 401)
+            self.assertEqual(guest.get("/lite/app.py").status_code, 404)
+            self.assertEqual(guest.get("/lite-other").status_code, 401)
             self.assertEqual(guest.post("/search", json={"query": "fixture"}).status_code, 401)
             response = guest.post("/media/authorize", json={"path": "/downloads/fixture.MP3"})
             self.assertEqual(response.status_code, 401)
@@ -276,6 +295,19 @@ class BackendRegressionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 502)
         self.assertEqual(response.json()["detail"], "YouTube audio is unavailable. Please try again later.")
         self.assertNotIn("private", response.text)
+
+    def test_cover_upload_replaces_an_older_format(self):
+        playlist = self.api.db.create_playlist(self.user["id"], "Phone photos")
+        url = "/playlists/" + playlist["id"] + "/cover"
+        for content, mime in [(b"first", "image/jpeg"), (b"replacement", "image/png")]:
+            upload = self.client.post(url + "/upload", files={"file": ("camera", content, mime)})
+            self.assertEqual(upload.status_code, 200)
+            cover = self.client.get(url)
+            self.assertEqual(cover.headers["content-type"], mime)
+            self.assertEqual(cover.content, content)
+        rejected = self.client.post(url + "/upload", files={"file": ("bad", b"x", "text/html")})
+        self.assertEqual(rejected.status_code, 400)
+        self.assertEqual(self.client.get(url).content, b"replacement")
 
     def test_cover_requires_auth_and_accepts_owner(self):
         playlist = self.api.db.create_playlist(self.user["id"], "Cover fixture")

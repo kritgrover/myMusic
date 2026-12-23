@@ -11,10 +11,12 @@ class ApiService {
   final AuthHttpClient _client;
   final Duration metadataTimeout;
   final Duration jobRequestTimeout;
+  final Duration mediaAuthorizationTimeout;
 
   ApiService(
       {String? baseUrl,
       AuthHttpClient? client,
+      this.mediaAuthorizationTimeout = const Duration(seconds: 15),
       this.metadataTimeout = const Duration(milliseconds: 1200),
       this.jobRequestTimeout = const Duration(seconds: 8)})
       : baseUrl = baseUrl ?? AppConfig.apiBaseUrl,
@@ -27,11 +29,13 @@ class ApiService {
     final canonical = canonicalMediaUrl(url, baseUrl: baseUrl);
     if (!isProtectedMediaUrl(canonical, baseUrl: baseUrl)) return canonical;
     final path = Uri.parse(canonical).path;
-    final response = await _client.post(
-      Uri.parse('$baseUrl/media/authorize'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({'path': path}),
-    );
+    final response = await _client
+        .post(
+          Uri.parse('$baseUrl/media/authorize'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'path': path}),
+        )
+        .timeout(mediaAuthorizationTimeout);
     if (response.statusCode != 200) {
       if ((response.statusCode == 404 || response.statusCode == 410) &&
           path.startsWith('/downloads/')) {

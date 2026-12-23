@@ -89,4 +89,23 @@ void main() {
     expect(result.single.filename, isEmpty);
     expect(result.single.url, 'https://example.com/a');
   });
+
+  test('a stale import does not replace a saved video with a different song',
+      () {
+    final imported = PlaylistTrack(
+        id: 'a',
+        title: 'Sky',
+        artist: 'North',
+        filename: 'old.m4a',
+        url: 'https://youtu.be/abcdefghijk');
+    final files = [file('old.m4a', 'Sea', 'South')];
+    final result = matchPlaylistDownloads([imported], files).single;
+    expect(result.filename, isEmpty);
+    expect(result.url, imported.url);
+    expect(imported.filename, 'old.m4a');
+    expect(
+        matchPlaylistDownloads([imported], files,
+            confirmedDownloads: {'a': 'old.m4a'}).single.filename,
+        'old.m4a');
+  });
 }

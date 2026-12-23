@@ -82,6 +82,16 @@ void main() {
   const base = AppConfig.defaultApiBaseUrl;
   const canonical = '$base/downloads/my%20song.m4a';
 
+  test('unreachable authorization cannot leave the player preparing forever',
+      () async {
+    final client = AuthHttpClient(
+        client: MockClient((_) => Completer<http.Response>().future));
+    final api = ApiService(
+        client: client, mediaAuthorizationTimeout: const Duration(milliseconds: 5));
+    await expectLater(api.authorizeMediaUrl(canonical),
+        throwsA(isA<TimeoutException>()));
+  });
+
   test('media capability uses bearer POST and preserves encoded canonical path',
       () async {
     final requests = <http.Request>[];

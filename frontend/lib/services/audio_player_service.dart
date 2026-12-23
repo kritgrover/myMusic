@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:just_audio/just_audio.dart';
 import '../config.dart';
 import 'api_service.dart';
@@ -10,6 +11,12 @@ import 'offline_media_resolver.dart';
 
 typedef MediaUrlResolver = Future<String> Function(String canonicalUrl);
 
+// Both a decoded Web Audio file and a just_audio deck can fade into a stream.
+typedef _FadeSource = ({
+  Future<void> Function(double) setVolume,
+  Future<void> Function() stop,
+});
+
 enum PlayerState { stopped, playing, paused, buffering }
 
 class _PreparedNext {
@@ -18,6 +25,7 @@ class _PreparedNext {
   final Duration crossfade;
   final Object sourceTag = Object();
   AudioPlayer? deck;
+  Stopwatch? webStreamAge;
   bool ready = false;
   _PreparedNext(this.canonical, this.token, this.crossfade);
 }
@@ -33,6 +41,8 @@ class AudioPlayerService {
   late AudioPlayer _active;
   final MediaUrlResolver _resolveMediaUrl;
   final ScheduledAudioEngine? _scheduled;
+  final bool _webPlayback;
+  Stopwatch? _webStreamAge;
   final _errors = StreamController<String>.broadcast();
   final _positions = StreamController<Duration>.broadcast();
   final _durations = StreamController<Duration?>.broadcast();
@@ -58,7 +68,7 @@ class AudioPlayerService {
   String? _currentUrl;
   String? _preloadedUrl;
   _PreparedNext? _next;
-  AudioPlayer? _outgoing;
+  _FadeSource? _outgoing;
   Timer? _transitionTimer;
   Stopwatch? _fadeClock;
   Duration _fadeLength = Duration.zero;
@@ -75,8 +85,10 @@ class AudioPlayerService {
       AudioPlayer? preloadPlayer,
       MediaUrlResolver? mediaUrlResolver,
       ScheduledAudioEngine? scheduledEngine,
+      bool webPlayback = kIsWeb,
       bool useScheduledEngine = true})
-      : _first = player ??
+      : _webPlayback = webPlayback,
+        _first = player ??
             AudioPlayer(handleInterruptions: !externalInterruptionHandling),
         _second = preloadPlayer ??
             AudioPlayer(handleInterruptions: !externalInterruptionHandling),
@@ -93,6 +105,7 @@ class AudioPlayerService {
         engine.positionStream.listen((_) {
           if (_usingScheduled && !_restored && _loadingRequest == null) {
             _publishPosition();
+            _checkTransition();
           }
         }),
         engine.durationStream.listen((_) {
@@ -112,7 +125,7 @@ class AudioPlayerService {
         }),
         engine.completionStream.listen((_) {
           if (_usingScheduled && !_restored && _loadingRequest == null) {
-            _emitCompletion();
+            _completeOrHandoff();
           }
         }),
         engine.handoffStream.listen((token) {
@@ -149,11 +162,7 @@ class AudioPlayerService {
         }
         _detectNativeHandoff(deck);
         if (state.processingState == ProcessingState.completed) {
-          if (_next?.ready == true && _next?.deck != null) {
-            unawaited(_beginCrossfade(_next!, Duration.zero));
-          } else {
-            _emitCompletion();
-          }
+          _completeOrHandoff();
         } else {
           _completed = false;
         }
@@ -255,6 +264,15 @@ class AudioPlayerService {
     _completions.add(null);
   }
 
+  void _completeOrHandoff() {
+    final next = _next;
+    if (next != null && next.ready && next.deck != null) {
+      unawaited(_beginCrossfade(next, Duration.zero));
+    } else {
+      _emitCompletion();
+    }
+  }
+
   Duration _clampPosition(Duration value, Duration length) => Duration(
       milliseconds: value.inMilliseconds
           .clamp(0, length > Duration.zero ? length.inMilliseconds : 86400000));
@@ -346,10 +364,20 @@ class AudioPlayerService {
     return deck.setAudioSource(source, initialPosition: at);
   }
 
+  // Web Audio's decodeAudioData needs the complete file. Let the browser's
+  // audio element request ranges for YouTube, including its initial probe.
+  bool _webStream(String? canonical) =>
+      _webPlayback &&
+      canonical != null &&
+      ApiService.isProtectedMediaUrl(canonical) &&
+      Uri.parse(canonical).path.startsWith('/stream/');
+
   Future<void> _load(
       String canonical, String playable, Duration at, int request) async {
     final engine = _scheduled;
-    if (engine != null && !_progressiveSources.contains(canonical)) {
+    final stream = _webStream(canonical);
+    _webStreamAge = null;
+    if (!stream && engine != null && !_progressiveSources.contains(canonical)) {
       try {
         await engine.load(playable, position: at);
         if (_disposed || request != _playRequest) return;
@@ -375,18 +403,34 @@ class AudioPlayerService {
     if (_usingScheduled) await engine?.stop();
     if (_disposed || request != _playRequest) return;
     _usingScheduled = false;
+    // just_audio_web automatically plays a replacement when the previous
+    // source is still playing. Start it explicitly so rejection reaches us.
+    if (stream && _active.playing) await _active.pause();
+    if (_disposed || request != _playRequest) return;
+    final age = stream ? (Stopwatch()..start()) : null;
     await _loadNative(_active, playable, at);
     if (!_disposed && request == _playRequest) {
+      _webStreamAge = age;
       await _active.setVolume(_effectiveVolume);
     }
   }
 
   void _startPlayback() {
     final request = _playRequest;
-    final future = _usingScheduled ? _scheduled!.play() : _active.play();
+    final deck = _active;
+    final future = _usingScheduled ? _scheduled!.play() : deck.play();
     // Native play futures last until playback stops, so never await them.
-    unawaited(future.catchError((Object error) {
-      if (!_disposed && request == _playRequest) {
+    unawaited(future.catchError((Object error) async {
+      if (_disposed || request != _playRequest || !identical(deck, _active)) {
+        return;
+      }
+      if (_webPlayback && !_usingScheduled) {
+        // just_audio sets playing=true before HTMLMediaElement.play() settles.
+        // Reset it on autoplay rejection so the next Play tap can retry.
+        await deck.pause().catchError((_) {});
+      }
+      if (!_disposed && request == _playRequest && identical(deck, _active)) {
+        _publishState();
         _errors.add(
             _currentUrl != null && ApiService.isProtectedMediaUrl(_currentUrl!)
                 ? 'Could not play this track. Please try again.'
@@ -444,15 +488,18 @@ class AudioPlayerService {
       await clearing;
       await _fadeFinished?.future;
       if (!_validNext(next, request) || _restored) return;
-      if (!_usingScheduled && _scheduled != null) {
+      if (!_usingScheduled && _scheduled != null && !_webStream(_currentUrl)) {
         return; // progressive web fallback
       }
       final playable = await _resolveMediaUrl(next.canonical);
       if (!_validNext(next, request)) return;
-      if (_usingScheduled) {
+      final stream = _webStream(next.canonical);
+      if (stream) next.webStreamAge = Stopwatch()..start();
+      if (_usingScheduled && !stream) {
         await _scheduled!
             .stageNext(playable, token: next, crossfade: next.crossfade);
-      } else if (next.crossfade > Duration.zero) {
+      } else if (_usingScheduled || next.crossfade > Duration.zero) {
+        // Keep YouTube progressive when the outgoing file uses Web Audio.
         final idle = _idle;
         next.deck = idle;
         await idle.stop();
@@ -577,6 +624,7 @@ class AudioPlayerService {
     _next = null;
     _preloadedUrl = null;
     _currentUrl = next.canonical;
+    _webStreamAge = next.webStreamAge;
     _completed = false;
     ++_handoffRevision;
     _handoffs
@@ -627,7 +675,10 @@ class AudioPlayerService {
         _outgoing != null) {
       return;
     }
-    _outgoing = _active;
+    _outgoing = _usingScheduled
+        ? (setVolume: _scheduled!.setVolume, stop: _scheduled!.stop)
+        : (setVolume: _active.setVolume, stop: _active.stop);
+    _usingScheduled = false;
     _fadeLength = length;
     _fadeClock = Stopwatch()..start();
     _fadeFinished = Completer<void>();
@@ -682,6 +733,19 @@ class AudioPlayerService {
     final canonical = _currentUrl;
     if (_restored && canonical == null) {
       throw StateError('No audio source is available.');
+    }
+    // A trusted Play tap may be needed after an autoplay rejection. Reuse
+    // the loaded element without awaiting another request while its link is
+    // fresh (the backend's minimum media-token lifetime is 60 seconds).
+    if (!_restored &&
+        !_completed &&
+        _loadingRequest == null &&
+        _webStreamAge != null &&
+        _webStreamAge!.elapsed < const Duration(seconds: 30) &&
+        _active.processingState == ProcessingState.ready) {
+      _startPlayback();
+      _publish();
+      return;
     }
     _loadingRequest = request;
     try {
