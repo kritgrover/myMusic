@@ -1,4 +1,3 @@
-import 'dart:math';
 import 'package:flutter/material.dart';
 import '../widgets/save_track_button.dart';
 import 'package:image_picker/image_picker.dart';
@@ -7,6 +6,7 @@ import '../services/playlist_service.dart';
 import '../services/api_service.dart';
 import '../services/auth_http_client.dart';
 import '../services/queue_service.dart';
+import '../services/track_playback_helper.dart';
 import '../services/offline_download_service.dart';
 import '../services/recently_played_service.dart';
 import '../models/playlist.dart';
@@ -200,16 +200,16 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
             return artistA.compareTo(artistB);
           }
           // If artists are the same, sort by song name
-          final titleA = (a.title ?? '').toLowerCase();
-          final titleB = (b.title ?? '').toLowerCase();
+          final titleA = a.title.toLowerCase();
+          final titleB = b.title.toLowerCase();
           return titleA.compareTo(titleB);
         });
         return tracks;
       case PlaylistSortOption.songName:
         // Sort by song name
         tracks.sort((a, b) {
-          final titleA = (a.title ?? '').toLowerCase();
-          final titleB = (b.title ?? '').toLowerCase();
+          final titleA = a.title.toLowerCase();
+          final titleB = b.title.toLowerCase();
           return titleA.compareTo(titleB);
         });
         return tracks;
@@ -278,7 +278,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         filename: track.filename,
         originalUrl: track.url,
         thumbnail: track.thumbnail,
-        spotifyId: ApiService.spotifyTrackId(track.url, id: track.id),
+        spotifyId: track.spotifyId ??
+            ApiService.spotifyTrackId(track.url, id: track.id),
       );
 
   Future<Map<String, dynamic>> _serverDownload(PlaylistTrack track) async {
@@ -453,7 +454,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         track.artist,
         album: track.album,
         duration: track.duration,
-        spotifyId: ApiService.spotifyTrackId(track.url, id: track.id),
+        spotifyId: track.spotifyId ??
+            ApiService.spotifyTrackId(track.url, id: track.id),
       );
 
   Future<void> _playTrack(PlaylistTrack track) async {
@@ -470,7 +472,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
           trackArtist: track.artist,
           album: track.album,
           duration: track.duration,
-          spotifyId: ApiService.spotifyTrackId(track.url, id: track.id),
+          spotifyId: track.spotifyId ??
+              ApiService.spotifyTrackId(track.url, id: track.id),
           url: url,
         );
         // Tracking is now done in PlayerStateService when song starts
@@ -483,13 +486,15 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
             ),
           );
         }
-      } else if (track.url != null && track.url!.isNotEmpty) {
-        // Resolve to YouTube if URL is Spotify or other non-YouTube
+      } else if (track.url?.isNotEmpty == true ||
+          track.title.trim().isNotEmpty) {
+        // Imports can have song metadata without a source URL.
         if (widget.playerStateService != null) {
           try {
             final youtubeUrl = await _resolveTrackUrlToYouTube(track);
-            if (youtubeUrl == null)
+            if (youtubeUrl == null || youtubeUrl.isEmpty) {
               throw StateError('No matching recording found');
+            }
 
             final result = await _apiService.getStreamingUrl(
               url: youtubeUrl,
@@ -504,7 +509,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
               trackArtist: result.artist,
               album: track.album,
               duration: track.duration,
-              spotifyId: ApiService.spotifyTrackId(track.url, id: track.id),
+              spotifyId: track.spotifyId ??
+                  ApiService.spotifyTrackId(track.url, id: track.id),
               url: youtubeUrl,
             );
             // Tracking is now done in PlayerStateService when song starts
@@ -679,7 +685,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       ),
     );
 
-    if (result == null) return;
+    if (result == null || !mounted) return;
 
     try {
       if (result == 'remove') {
@@ -854,350 +860,93 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     }
   }
 
-  Future<void> _addPlaylistToQueue() async {
-    await _addPlaylistToQueueInternal(shuffle: false);
+  Future<void> _addPlaylistToQueue() => _queuePlaylist(play: false);
+
+  Future<void> _shufflePlaylistToQueue() =>
+      _queuePlaylist(play: true, shuffle: true);
+
+  Future<void> _playPlaylist() => _queuePlaylist(play: true);
+
+  // Queue entries must remain playable after this screen is closed. Keep the
+  // loader on the shared playback helper, without retaining this widget's state.
+  TrackPlaybackHelper get _playback => TrackPlaybackHelper(
+        apiService: _apiService,
+        queueService: widget.queueService!,
+        playerStateService: widget.playerStateService,
+        playlistService: widget.playlistService,
+        offlineService: _offline,
+      );
+
+  QueueItem _queueItem(PlaylistTrack track) {
+    if (track.filename.isNotEmpty) return _downloadItem(track);
+    return QueueItem.fromPlaylistTrackLazy(
+      trackId: track.id,
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      duration: track.duration,
+      thumbnail: track.thumbnail,
+      spotifyId: track.spotifyId,
+      // The resolver can also match imported songs from their metadata alone.
+      originalUrl: track.url ?? '',
+    );
   }
 
-  Future<void> _shufflePlaylistToQueue() async {
-    await _addPlaylistToQueueInternal(shuffle: true);
-  }
-
-  Future<void> _playPlaylist() async {
-    if (widget.queueService == null || widget.playerStateService == null) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Player or queue service not available'),
-            backgroundColor: Colors.red,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
+  Future<void> _queuePlaylist(
+      {required bool play, bool shuffle = false}) async {
+    if (!_canQueue) return;
+    final tracks = _sortedTracks;
+    if (tracks.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Playlist is empty'),
+          backgroundColor: Colors.red,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
       return;
     }
 
-    if (_playlist.tracks.isEmpty) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Playlist is empty'),
-            backgroundColor: Colors.red,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
+    if (shuffle) tracks.shuffle();
+    final queue = widget.queueService!;
+    final loader = _playback.loadStreamingUrl;
+    final playlist = _playlist;
+    try {
+      // Add metadata immediately. QueueService resolves only the selected
+      // recording and the upcoming song it preloads for gapless playback.
+      if (play) queue.clearQueue();
+      queue.addAllToQueue(
+        tracks.map(_queueItem).toList(),
+        isPlaylistQueue: true,
+        loadStreamingUrl: loader,
+      );
+      if (play) {
+        await queue.playItem(0, widget.playerStateService);
       }
-      return;
-    }
-
-    // Add playlist to recently played
-    if (widget.recentlyPlayedService != null) {
-      widget.recentlyPlayedService!.addPlaylist(
-        playlistId: _playlist.id,
-        title: _playlist.name,
-        thumbnail: widget.playlistService.coverImageUrl(_playlist),
+      if (!mounted) return;
+      await widget.recentlyPlayedService?.addPlaylist(
+        playlistId: playlist.id,
+        title: playlist.name,
+        thumbnail: widget.playlistService.coverImageUrl(playlist),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+              'Failed to ${play ? 'play playlist' : 'add playlist to queue'}: $error'),
+          backgroundColor: Colors.red,
+          behavior: SnackBarBehavior.floating,
+        ),
       );
     }
-
-    try {
-      // Use sorted tracks
-      final tracks = _sortedTracks;
-
-      final queueItems = <QueueItem>[];
-      int successCount = 0;
-      int failCount = 0;
-
-      for (final track in tracks) {
-        try {
-          QueueItem? queueItem;
-
-          if (track.filename.isNotEmpty) {
-            // Local file
-            queueItem = QueueItem.fromDownloadedFile(
-              filename: track.filename,
-              title: track.title,
-              artist: track.artist,
-              album: track.album,
-            );
-            queueItems.add(queueItem);
-            successCount++;
-          } else if (track.url != null && track.url!.isNotEmpty) {
-            // Need to get streaming URL - resolve to YouTube first if Spotify
-            try {
-              final youtubeUrl = await _resolveTrackUrlToYouTube(track);
-              if (youtubeUrl == null || youtubeUrl.isEmpty) {
-                failCount++;
-                continue;
-              }
-              final result = await _apiService.getStreamingUrl(
-                url: youtubeUrl,
-                title: track.title,
-                artist: track.artist ?? '',
-              );
-
-              queueItem = QueueItem.fromPlaylistTrack(
-                trackId: track.id,
-                title: result.title,
-                artist: result.artist,
-                streamingUrl: result.streamingUrl,
-                album: track.album,
-              );
-              queueItems.add(queueItem);
-              successCount++;
-            } catch (e) {
-              failCount++;
-              // Continue with next track
-            }
-          } else {
-            failCount++;
-          }
-        } catch (e) {
-          failCount++;
-          // Continue with next track
-        }
-      }
-
-      if (mounted) {
-        if (queueItems.isNotEmpty) {
-          widget.queueService!.clearQueue();
-          widget.queueService!.addAllToQueue(queueItems, isPlaylistQueue: true);
-
-          // Record playlist in recently played
-          if (widget.recentlyPlayedService != null) {
-            await widget.recentlyPlayedService!.addPlaylist(
-              playlistId: _playlist.id,
-              title: _playlist.name,
-              thumbnail: widget.playlistService.coverImageUrl(_playlist),
-            );
-          }
-
-          // Start playing the first item
-          await widget.queueService!.playItem(0, widget.playerStateService!);
-        }
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Failed to play playlist: $e'),
-            backgroundColor: Colors.red,
-            behavior: SnackBarBehavior.floating,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(8),
-            ),
-          ),
-        );
-      }
-    }
   }
 
-  Future<void> _addPlaylistToQueueInternal({required bool shuffle}) async {
-    if (widget.queueService == null) return;
-
-    if (_playlist.tracks.isEmpty) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Playlist is empty'),
-            backgroundColor: Colors.red,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
-      return;
-    }
-
-    // Add playlist to recently played
-    if (widget.recentlyPlayedService != null) {
-      widget.recentlyPlayedService!.addPlaylist(
-        playlistId: _playlist.id,
-        title: _playlist.name,
-        thumbnail: widget.playlistService.coverImageUrl(_playlist),
-      );
-    }
-
-    try {
-      // Use sorted tracks and shuffle if needed
-      final tracks = List<PlaylistTrack>.from(_sortedTracks);
-      if (shuffle) {
-        tracks.shuffle(Random());
-      }
-
-      final queueItems = <QueueItem>[];
-      int successCount = 0;
-      int failCount = 0;
-
-      for (final track in tracks) {
-        try {
-          QueueItem? queueItem;
-
-          if (track.filename.isNotEmpty) {
-            // Local file
-            queueItem = QueueItem.fromDownloadedFile(
-              filename: track.filename,
-              title: track.title,
-              artist: track.artist,
-              album: track.album,
-            );
-            queueItems.add(queueItem);
-            successCount++;
-          } else if (track.url != null && track.url!.isNotEmpty) {
-            // Need to get streaming URL - resolve to YouTube first if Spotify
-            try {
-              final youtubeUrl = await _resolveTrackUrlToYouTube(track);
-              if (youtubeUrl == null || youtubeUrl.isEmpty) {
-                failCount++;
-                continue;
-              }
-              final result = await _apiService.getStreamingUrl(
-                url: youtubeUrl,
-                title: track.title,
-                artist: track.artist ?? '',
-              );
-
-              queueItem = QueueItem.fromPlaylistTrack(
-                trackId: track.id,
-                title: result.title,
-                artist: result.artist,
-                streamingUrl: result.streamingUrl,
-                album: track.album,
-              );
-              queueItems.add(queueItem);
-              successCount++;
-            } catch (e) {
-              failCount++;
-              // Continue with next track
-            }
-          } else {
-            failCount++;
-          }
-        } catch (e) {
-          failCount++;
-          // Continue with next track
-        }
-      }
-
-      if (mounted) {
-        if (queueItems.isNotEmpty) {
-          // If shuffle is enabled, clear the existing queue first
-          if (shuffle) {
-            widget.queueService!.clearQueue();
-          }
-
-          widget.queueService!.addAllToQueue(queueItems, isPlaylistQueue: true);
-
-          // If shuffle is enabled, start playing the first song
-          if (shuffle && widget.playerStateService != null) {
-            // Record playlist in recently played when shuffle starts playing
-            if (widget.recentlyPlayedService != null) {
-              await widget.recentlyPlayedService!.addPlaylist(
-                playlistId: _playlist.id,
-                title: _playlist.name,
-                thumbnail: widget.playlistService.coverImageUrl(_playlist),
-              );
-            }
-            await widget.queueService!.playItem(0, widget.playerStateService!);
-          }
-        }
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-                'Failed to ${shuffle ? 'shuffle and ' : ''}add playlist to queue: $e'),
-            backgroundColor: Colors.red,
-            behavior: SnackBarBehavior.floating,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(8),
-            ),
-          ),
-        );
-      }
-    }
-  }
-
-  Future<void> _addToQueue(PlaylistTrack track) async {
-    if (widget.queueService == null) return;
-
-    try {
-      QueueItem? queueItem;
-
-      if (track.filename.isNotEmpty) {
-        // Local file
-        queueItem = QueueItem.fromDownloadedFile(
-          filename: track.filename,
-          title: track.title,
-          artist: track.artist,
-          album: track.album,
-        );
-      } else if (track.url != null && track.url!.isNotEmpty) {
-        // Need to get streaming URL - resolve to YouTube first if Spotify
-        try {
-          final youtubeUrl = await _resolveTrackUrlToYouTube(track);
-          if (youtubeUrl == null || youtubeUrl.isEmpty) {
-            if (mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text('Could not find "${track.title}" on YouTube'),
-                  backgroundColor: Colors.red,
-                  behavior: SnackBarBehavior.floating,
-                ),
-              );
-            }
-            return;
-          }
-          final result = await _apiService.getStreamingUrl(
-            url: youtubeUrl,
-            title: track.title,
-            artist: track.artist ?? '',
-          );
-
-          queueItem = QueueItem.fromPlaylistTrack(
-            trackId: track.id,
-            title: result.title,
-            artist: result.artist,
-            streamingUrl: result.streamingUrl,
-            album: track.album,
-          );
-        } catch (e) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text('Failed to get streaming URL: $e'),
-                backgroundColor: Colors.red,
-                behavior: SnackBarBehavior.floating,
-              ),
-            );
-          }
-          return;
-        }
-      } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('No URL or filename available'),
-              backgroundColor: Colors.red,
-              behavior: SnackBarBehavior.floating,
-            ),
-          );
-        }
-        return;
-      }
-
-      if (queueItem != null) {
-        widget.queueService!.addToQueue(queueItem);
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Failed to add to queue: $e'),
-            backgroundColor: Colors.red,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
-    }
+  void _addToQueue(PlaylistTrack track) {
+    widget.queueService?.addAllToQueue(
+      [_queueItem(track)],
+      loadStreamingUrl: _canQueue ? _playback.loadStreamingUrl : null,
+    );
   }
 
   bool get _canQueue =>
@@ -1249,6 +998,20 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     });
   }
 
+  Widget _backButton(BuildContext context) {
+    if (widget.onBack != null) {
+      return IconButton(
+        icon: const Icon(Icons.arrow_back),
+        onPressed: widget.onBack,
+        tooltip: 'Back to playlists',
+      );
+    }
+    // Search opens this screen as a route. The library shows it inline.
+    return Navigator.canPop(context)
+        ? const BackButton()
+        : const SizedBox.shrink();
+  }
+
   Widget _compactHeader(BuildContext context) {
     final theme = Theme.of(context);
     return Material(
@@ -1257,12 +1020,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
         child: Row(
           children: [
-            if (widget.onBack != null)
-              IconButton(
-                icon: const Icon(Icons.arrow_back),
-                onPressed: widget.onBack,
-                tooltip: 'Back to playlists',
-              ),
+            _backButton(context),
             _PlaylistCoverWidget(
               coverImageUrl: widget.playlistService.coverImageUrl(_playlist),
               primaryColor: theme.colorScheme.primary,
@@ -1394,12 +1152,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // Back button
-          if (widget.onBack != null)
-            IconButton(
-              icon: const Icon(Icons.arrow_back),
-              onPressed: widget.onBack,
-              tooltip: 'Back to playlists',
-            ),
+          _backButton(context),
           _PlaylistCoverWidget(
             coverImageUrl: widget.playlistService.coverImageUrl(_playlist),
             primaryColor: primaryColor,

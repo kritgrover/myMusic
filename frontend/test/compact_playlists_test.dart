@@ -63,6 +63,34 @@ Future<void> _show(WidgetTester tester, Widget child,
 }
 
 void main() {
+  testWidgets('search route gets a Back button without an inline callback',
+      (tester) async {
+    final playlist = _mix(0);
+    await _show(
+      tester,
+      Builder(
+        builder: (context) => TextButton(
+          onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
+            builder: (_) => Scaffold(
+              body: PlaylistDetailScreen(
+                playlist: playlist,
+                playlistService: _Library([playlist]),
+              ),
+            ),
+          )),
+          child: const Text('Search result'),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Search result'));
+    await tester.pumpAndSettle();
+    expect(find.byType(BackButton), findsOneWidget);
+    expect(find.byTooltip('Back to playlists'), findsNothing);
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    expect(find.text('Search result'), findsOneWidget);
+  });
+
   testWidgets('short library can scroll to an empty playlist and back',
       (tester) async {
     final playlist = _mix(0);
@@ -74,6 +102,7 @@ void main() {
     await tester.tap(find.text(playlist.name));
     await tester.pumpAndSettle();
     expect(find.byType(PlaylistDetailScreen), findsOneWidget);
+    expect(find.byType(BackButton), findsNothing);
     await tester.ensureVisible(find.text('Add Songs'));
     await tester.pumpAndSettle();
     expect(find.text('Add Songs').hitTestable(), findsOneWidget);
