@@ -171,10 +171,6 @@ class _PlaylistSelectionDialogState extends State<PlaylistSelectionDialog> {
         constraints: BoxConstraints(
           maxHeight: ResponsiveUtils.responsiveDialogHeight(context),
         ),
-        decoration: BoxDecoration(
-          color: surfaceColor,
-          borderRadius: BorderRadius.circular(16),
-        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
