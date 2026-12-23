@@ -71,9 +71,22 @@ app.add_middleware(
     expose_headers=["Content-Length", "Content-Range", "Accept-Ranges"],  # For streaming support
 )
 
-# Initialize download service
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-app.mount("/player", StaticFiles(directory=Path(BASE_DIR) / "player", html=True), name="player")
+LITE_PLAYER = Path(BASE_DIR) / "player"
+PHONE_BUILD = Path(BASE_DIR).parent / "frontend" / "build" / "phone"
+
+
+def player_directory(build: Path) -> Path:
+    """Use only the dedicated phone build, never a developer's web preview."""
+    if (build / "index.html").is_file() and (build / "flutter_bootstrap.js").is_file():
+        return build
+    return LITE_PLAYER
+
+
+app.mount("/player", StaticFiles(directory=player_directory(PHONE_BUILD), html=True), name="player")
+app.mount("/lite", StaticFiles(directory=LITE_PLAYER, html=True), name="lite")
+
+# Initialize download service
 DOWNLOADS_DIR = os.path.join(BASE_DIR, "downloads")
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
 
@@ -291,8 +304,14 @@ async def auth_middleware(request: Request, call_next):
     if request.method == "OPTIONS":
         return await call_next(request)
 
-    if path in public_paths or path == "/player" or path.startswith("/player/"):
+    if path in public_paths:
         return await call_next(request)
+    if path in ("/player", "/lite") or path.startswith(("/player/", "/lite/")):
+        result = await call_next(request)
+        # Revalidate the entry point and its JS after switching players or rebuilding.
+        result.headers["Cache-Control"] = "no-cache"
+        result.headers["Referrer-Policy"] = "no-referrer"
+        return result
 
     auth_header = request.headers.get("Authorization", "")
     payload = decode_access_token(auth_header.split(" ", 1)[1]) if auth_header.startswith("Bearer ") else None
